@@ -4,6 +4,7 @@ import type {
   PitchAnalysisResult,
   PitchContourOutput,
 } from '../shared/types'
+import { computeBilateralSlowMidi, segmentBaseNotes } from './noteSegmentation'
 import { computePitchContour } from './pitchContour'
 import { extractPitchMarks } from './pitchMarks'
 import { applyTdPsola } from './tdPsola'
@@ -20,6 +21,8 @@ export function analyzeAudio(
   const mono = downmixForAnalysis(channels)
   const yin = analyzeYin(mono, sampleRate)
   const analysisMarks = extractPitchMarks(mono, sampleRate, yin)
+  const slowMidi = computeBilateralSlowMidi(yin)
+  const baseNotes = segmentBaseNotes(yin, slowMidi)
 
   return {
     sampleRate: yin.sampleRate,
@@ -27,6 +30,8 @@ export function analyzeAudio(
     windowSamples: yin.windowSamples,
     frameCentersSec: yin.frameCentersSec,
     rawMidi: yin.rawMidi,
+    slowMidi,
+    baseNotes,
     voiced: yin.voiced,
     voicingConfidence: yin.voicingConfidence,
     rms: yin.rms,

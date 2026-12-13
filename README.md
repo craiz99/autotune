@@ -2,7 +2,7 @@
 
 **Inton** is a minimalist macOS vocal DAW built with a Swiss International Typographic Style / Dieter Rams Braun interface and a pure TypeScript DSP engine (zero native C++ / `node-gyp` build dependencies).
 
-It combines multi-track vocal recording and backing-track playback with non-destructive **subtle, formant-preserving pitch correction** (TD-PSOLA + FFT-YIN + edge-preserving bilateral smoothing), musical **added vibrato** (delayed onset bloom on sustained notes with natural-vibrato ducking), a clean per-track **Vocal Tone Channel Strip**, single-file `.inton` project persistence, and 16/24-bit Stereo WAV mixdown export.
+It combines multi-track vocal recording and backing-track playback with non-destructive **subtle, formant-preserving pitch correction** (TD-PSOLA + FFT-YIN + edge-preserving bilateral smoothing), an **Interactive Expandable Note-Target Pitch Editor** with direct semitone note dragging and reference-tone auditioning, musical **added vibrato** (delayed onset bloom on sustained notes with natural-vibrato ducking), a clean per-track **Vocal Tone Channel Strip**, single-file `.inton` project persistence, and 16/24-bit Stereo WAV mixdown export.
 
 ---
 
@@ -37,15 +37,22 @@ npm run dev
 
 ## Try It Immediately — Built-In Demo Take
 
-You can audition Inton's subtle pitch correction, added vibrato, and tone strip right away without plugging in a microphone:
+You can audition Inton's subtle pitch correction, interactive note-target editing, added vibrato, and tone strip right away without plugging in a microphone:
 
 1. Click **`DEMO`** in the top bar (or press **`⇧⌘D`**). Inton synthesizes a realistic formant vocal phrase (with gentle pitch drift and a sustained final note) alongside a warm stereo backing pad, pre-configured with **`65% STRENGTH`**, **`25¢ ADD VIB`**, **`HPF 80 Hz`**, **`25% COMPRESS`**, and **`18% ROOM`**.
 2. Press **`Space`** to play.
-3. In **`01 / PITCH CORRECTION`**:
-   - Switch between **`CHROMATIC`**, **`SCALE`** (`C Major`), and **`CUSTOM`** note tiles.
-   - Sweep **`STRENGTH`** (starts at `65%` — compare subtle polish vs. `85%` tighter lock) and **`GLIDE`** (`80 ms`), and toggle **`A/B BYPASS`** to hear the difference.
-   - Adjust **`ADD VIB`** (starts at `25¢` — try `0¢` vs. `25–35¢`) and notice how vibrato blooms organically on the held final note after `220 ms` (`ONSET`) without creating pitch steps on faster notes.
-4. In **`02 / TONE STRIP`**, audition the active **`HPF 80 Hz`**, **`25% COMPRESS`**, and **`18% ROOM`** settings, try dialing **`+2.0 dB WARMTH`** / **`+2.0 dB AIR`** or toggling **`A/B BYPASS`**, and click **`EXPORT WAV`** (**`⌘E`**) to render a normalized 24-bit stereo WAV.
+3. In **`01 / PITCH`**:
+   - Click **`EXPAND`** in the top-right corner of the Pitch Editor to open the taller note-target view (`COMPACT` returns to the compact height).
+   - Hover over any detected note block to inspect the live **`SUNG → AIM`** pitch and cents readout.
+   - Drag any note block up or down (up to ±5 semitones) to aim pitch correction at a specific target note — Inton plays a soft reference pitch tone as you cross semitones and highlights overridden notes in Swiss Red.
+   - Double-click an overridden note (or press **`Backspace`** / **`Delete`** while focused) to return it to auto-scale, or click **`RESET (N)`** to reset all manual overrides for the inspected clip.
+   - Switch between **`CHROMATIC`**, **`SCALE`** (`C Major`), and **`CUSTOM`** note tiles, sweep **`STRENGTH`** and **`GLIDE`**, adjust **`ADD VIB`**, and toggle **`A/B BYPASS`** to hear the difference.
+4. **Scrub effortlessly** anywhere in your take:
+   - Drag the red playhead handle on the timeline ruler (with a live floating timecode pill), click/drag anywhere along the bar ruler, click any empty lane space to select and seek, or scrub directly across the Pitch Editor's **Mini Scrub Ruler** to jump straight to a note.
+5. **Stack vocal & audio layers**:
+   - Click **`+ VOCAL`** directly below your tracks (or **`+`** in the **`LAYERS`** header / press **`⇧⌘N`**) to create, select, and auto-arm a new vocal layer in one undoable step, ready to record harmonies immediately.
+   - Click **`+ AUDIO`** (or drag-and-drop any audio file onto the window) to import a backing track or stem onto a new layer.
+6. In **`02 / TONE STRIP`**, audition **`HPF 80 Hz`**, **`25% COMPRESS`**, and **`18% ROOM`**, try dialing **`+2.0 dB WARMTH`** / **`+2.0 dB AIR`** or toggling **`A/B BYPASS`**, and click **`EXPORT WAV`** (**`⌘E`**) to render a normalized 24-bit stereo WAV.
 
 ---
 
@@ -114,10 +121,16 @@ npm run test:e2e    # Playwright real Electron fake-mic end-to-end audio & expor
 | Shortcut | Action |
 | :--- | :--- |
 | **`Space`** | Play / Pause (or Stop Recording) |
-| **`R`** | Start / Stop Recording on armed track |
+| **`R`** | Start / Stop Recording on armed layer |
 | **`S`** | Split selected clip at playhead |
-| **`M`** | Mute / Unmute selected track |
-| **`Delete` / `Backspace`** | Delete selected clip |
+| **`M`** | Mute / Unmute selected layer |
+| **`Delete` / `Backspace`** | Delete selected clip (or reset focused note in Pitch Editor) |
+| **`←` / `→`** (Pitch Editor) | Select previous / next detected note block |
+| **`↑` / `↓`** (Pitch Editor) | Nudge selected note target ±1 semitone (with reference tone) |
+| **`Esc`** (Pitch Editor) | Cancel active note drag / clear note selection |
+| **`←` / `→`** (Playhead Handle) | Scrub playhead ±0.5 s (`Shift + ←` / `→` for ±2 s) |
+| **`Home`** (Playhead Handle) | Jump playhead to `00:00.00` |
+| **`⇧⌘N` / `Ctrl+Shift+N`** | New auto-armed Vocal Layer |
 | **`⌘Z` / `Ctrl+Z`** | Undo |
 | **`⇧⌘Z` / `Ctrl+Shift+Z`** | Redo |
 | **`⌘N` / `Ctrl+N`** | New Project |

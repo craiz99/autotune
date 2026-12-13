@@ -1,4 +1,4 @@
-import React, { useMemo } from 'react'
+import React, { useCallback, useMemo } from 'react'
 import {
   getEffectiveNoteMask,
   getEffectivePitchParams,
@@ -15,29 +15,39 @@ import type { ContourPlayheadMeta } from './PitchContourCanvas'
 
 export interface PitchInspectorProps {
   track: Track
+  isExpanded: boolean
+  onToggleExpand: () => void
   liveNoteRef: React.MutableRefObject<HTMLSpanElement | null>
   liveCentsRef: React.MutableRefObject<HTMLSpanElement | null>
   pitchPlayheadRef: React.MutableRefObject<HTMLDivElement | null>
   contourMetaRef: React.MutableRefObject<ContourPlayheadMeta | null>
+  onScrubFrame?: () => void
 }
 
 export const PitchInspector: React.FC<PitchInspectorProps> = ({
   track,
+  isExpanded,
+  onToggleExpand,
   liveNoteRef,
   liveCentsRef,
   pitchPlayheadRef,
   contourMetaRef,
+  onScrubFrame,
 }) => {
   const projectKey = useDawStore((s) => s.project.projectKey)
   const projectScale = useDawStore((s) => s.project.projectScale)
   const assets = useDawStore((s) => s.project.assets)
   const selectedClipId = useDawStore((s) => s.selectedClipId)
+  const isRecording = useDawStore((s) => s.isRecording)
+  const isCountingIn = useDawStore((s) => s.isCountingIn)
   const updateTrackPitch = useDawStore((s) => s.updateTrackPitch)
   const toggleTrackPitchCustomNote = useDawStore((s) => s.toggleTrackPitchCustomNote)
+  const resetClipNoteOverrides = useDawStore((s) => s.resetClipNoteOverrides)
   const beginTransaction = useDawStore((s) => s.beginTransaction)
   const commitTransaction = useDawStore((s) => s.commitTransaction)
 
   const { pitch } = track
+  const isBusyRecording = isRecording || isCountingIn
   const customNotesKey = pitch.customNotes.map((b) => (b ? '1' : '0')).join('')
   const effectiveMask = useMemo(
     () => getEffectiveNoteMask(projectKey, projectScale, pitch),
@@ -52,14 +62,46 @@ export const PitchInspector: React.FC<PitchInspectorProps> = ({
       customNotesKey,
     ],
   )
-  const effectiveParams = getEffectivePitchParams({ projectKey, projectScale }, track)
-  const processingActive = isPitchProcessingActive(effectiveParams)
-  const controlsDimmed = !pitch.enabled || pitch.bypassed
 
-  // Sync contour with selected clip if on this track, otherwise track's first clip
+  // Sync pitch editor with selected clip if on this track, otherwise track's first clip
   const inspectedClip =
     track.clips.find((c) => c.id === selectedClipId) ?? track.clips[0] ?? null
   const inspectedAsset = inspectedClip ? assets[inspectedClip.assetId] : undefined
+
+  const effectiveParams = getEffectivePitchParams(
+    { projectKey, projectScale },
+    track,
+    inspectedClip?.assetId,
+  )
+  const processingActive = isPitchProcessingActive(effectiveParams)
+  const controlsDimmed = !pitch.enabled || pitch.bypassed
+  const isLockedForDrag = controlsDimmed || isBusyRecording
+
+  // Count note overrides overlapping the currently inspected clip's asset window
+  const clipOverrideCount = useMemo(() => {
+    if (!inspectedClip) return 0
+    const overrides = track.noteOverrides?.[inspectedClip.assetId]
+    if (!overrides || overrides.length === 0) return 0
+    const clipStart = inspectedClip.trimStart
+    const clipEnd = inspectedClip.trimStart + inspectedClip.duration
+    let count = 0
+    for (const ov of overrides) {
+      if (ov.endSec > clipStart && ov.startSec < clipEnd) {
+        count++
+      }
+    }
+    return count
+  }, [inspectedClip, track.noteOverrides])
+
+  const handleResetClipOverrides = useCallback(() => {
+    if (!inspectedClip || isBusyRecording) return
+    resetClipNoteOverrides(
+      track.id,
+      inspectedClip.assetId,
+      inspectedClip.trimStart,
+      inspectedClip.trimStart + inspectedClip.duration,
+    )
+  }, [inspectedClip, isBusyRecording, resetClipNoteOverrides, track.id])
 
   const handleModeChange = (mode: PitchMode) => {
     if (mode === 'custom' && pitch.mode !== 'custom') {
@@ -85,13 +127,13 @@ export const PitchInspector: React.FC<PitchInspectorProps> = ({
   return (
     <section
       aria-label="Pitch Correction"
-      className="flex flex-col justify-between gap-2 min-w-0 h-full"
+      className="flex flex-col gap-2 min-w-0 h-full overflow-hidden"
     >
-      {/* Top Header Row */}
-      <div className="flex items-center justify-between gap-1.5 min-w-0">
-        <div className="flex items-center gap-1.5 min-w-0">
-          <span className="sw-section-label shrink-0" style={{ letterSpacing: '0.08em' }}>
-            01 / PITCH CORRECTION
+      {/* Top Header Row — compact layout fits 1080px with OVERRIDE + RESET (N) + EXPAND */}
+      <div className="flex items-center justify-between gap-1 min-w-0 shrink-0">
+        <div className="flex items-center gap-1 min-w-0">
+          <span className="sw-section-label shrink-0" style={{ letterSpacing: '0.07em' }}>
+            01 / PITCH
           </span>
 
           <button
@@ -103,24 +145,24 @@ export const PitchInspector: React.FC<PitchInspectorProps> = ({
               updateTrackPitch(track.id, { enabled: !pitch.enabled })
             }}
             className={`sw-btn sw-btn--compact shrink-0 ${pitch.enabled ? 'sw-btn--active' : ''}`}
-            style={{ minWidth: 34, padding: '0 6px' }}
+            style={{ minWidth: 28, padding: '0 5px', fontSize: '9px' }}
           >
             {pitch.enabled ? 'ON' : 'OFF'}
           </button>
 
           {/* Live Note & Cents Deviation Readout (driven by App rAF loop) */}
           <div
-            className="flex items-center gap-1 px-1.5 h-[22px] rounded-[2px] border tabular shrink-0"
+            className="flex items-center gap-1 px-1 h-[22px] rounded-[2px] border tabular shrink-0"
             style={{
               borderColor: 'var(--border-hairline)',
               backgroundColor: 'var(--bg-canvas)',
-              fontSize: '10px',
+              fontSize: '9.5px',
             }}
           >
             <span
               ref={liveNoteRef}
               data-testid="live-detected-note"
-              style={{ fontWeight: 700, color: 'var(--ink-primary)', minWidth: 18 }}
+              style={{ fontWeight: 700, color: 'var(--ink-primary)', minWidth: 16 }}
             >
               --
             </span>
@@ -131,7 +173,7 @@ export const PitchInspector: React.FC<PitchInspectorProps> = ({
               style={{
                 fontWeight: 600,
                 color: 'var(--ink-muted)',
-                minWidth: 30,
+                minWidth: 26,
                 textAlign: 'right',
               }}
             >
@@ -140,7 +182,7 @@ export const PitchInspector: React.FC<PitchInspectorProps> = ({
           </div>
         </div>
 
-        {/* Right Controls: Per-track Scale Override + A/B Bypass */}
+        {/* Right Controls: Per-track Scale Override + A/B Bypass + Note Reset & Editor Expand */}
         <div className="flex items-center gap-1 shrink-0">
           {pitch.mode === 'scale' && (
             <div className="flex items-center gap-1">
@@ -154,7 +196,7 @@ export const PitchInspector: React.FC<PitchInspectorProps> = ({
                   updateTrackPitch(track.id, { useProjectKey: !pitch.useProjectKey })
                 }}
                 className={`sw-btn sw-btn--compact ${pitch.useProjectKey ? '' : 'sw-btn--active'}`}
-                style={{ padding: '0 6px' }}
+                style={{ padding: '0 5px', fontSize: '9px', letterSpacing: '0.05em' }}
               >
                 {pitch.useProjectKey ? 'PROJ KEY' : 'OVERRIDE'}
               </button>
@@ -165,7 +207,12 @@ export const PitchInspector: React.FC<PitchInspectorProps> = ({
                     aria-label="Track pitch key override"
                     data-testid="pitch-override-key"
                     className="sw-select"
-                    style={{ height: 22, fontSize: '9.5px', padding: '0 16px 0 5px' }}
+                    style={{
+                      height: 22,
+                      fontSize: '9px',
+                      padding: '0 14px 0 4px',
+                      backgroundPosition: 'right 4px center',
+                    }}
                     value={pitch.overrideKey}
                     onChange={(e) => {
                       updateTrackPitch(track.id, {
@@ -184,7 +231,13 @@ export const PitchInspector: React.FC<PitchInspectorProps> = ({
                     aria-label="Track scale override"
                     data-testid="pitch-override-scale"
                     className="sw-select"
-                    style={{ height: 22, fontSize: '9.5px', padding: '0 16px 0 5px', maxWidth: 82 }}
+                    style={{
+                      height: 22,
+                      fontSize: '9px',
+                      padding: '0 14px 0 4px',
+                      backgroundPosition: 'right 4px center',
+                      maxWidth: 70,
+                    }}
                     value={pitch.overrideScale}
                     onChange={(e) => {
                       updateTrackPitch(track.id, {
@@ -213,15 +266,55 @@ export const PitchInspector: React.FC<PitchInspectorProps> = ({
               updateTrackPitch(track.id, { bypassed: !pitch.bypassed })
             }}
             className={`sw-btn sw-btn--compact ${pitch.bypassed ? 'sw-btn--active' : ''}`}
-            style={{ padding: '0 6px' }}
+            style={{ padding: '0 5px', fontSize: '9px', letterSpacing: '0.05em' }}
           >
             A/B BYPASS
+          </button>
+
+          {clipOverrideCount > 0 && (
+            <button
+              type="button"
+              data-testid="btn-reset-notes"
+              disabled={isBusyRecording}
+              title="Reset manual note targets for this clip"
+              onClick={(e) => {
+                e.currentTarget.blur()
+                handleResetClipOverrides()
+              }}
+              className="sw-btn sw-btn--compact tabular"
+              style={{
+                padding: '0 5px',
+                fontSize: '9px',
+                letterSpacing: '0.05em',
+                color: 'var(--accent-red)',
+                borderColor: 'rgba(217, 43, 43, 0.35)',
+              }}
+            >
+              RESET ({clipOverrideCount})
+            </button>
+          )}
+
+          <button
+            type="button"
+            data-testid="btn-pitch-expand"
+            aria-expanded={isExpanded}
+            title={
+              isExpanded ? 'Compact pitch editor' : 'Expand pitch editor for detailed note editing'
+            }
+            onClick={(e) => {
+              e.currentTarget.blur()
+              onToggleExpand()
+            }}
+            className={`sw-btn sw-btn--compact ${isExpanded ? 'sw-btn--active' : ''}`}
+            style={{ padding: '0 5px', fontSize: '9px', letterSpacing: '0.05em' }}
+          >
+            {isExpanded ? 'COMPACT' : 'EXPAND'}
           </button>
         </div>
       </div>
 
       {/* Mode Segmented Control + 12-Note Matrix */}
-      <div className="flex items-center gap-2.5 min-w-0">
+      <div className="flex items-center gap-2.5 min-w-0 shrink-0">
         <div className="sw-segmented shrink-0" role="group" aria-label="Pitch correction mode">
           <button
             type="button"
@@ -268,19 +361,23 @@ export const PitchInspector: React.FC<PitchInspectorProps> = ({
         />
       </div>
 
-      {/* Retina Semitone Pitch Contour Graph */}
+      {/* Interactive Expandable Note-Target Pitch Editor */}
       <PitchContourCanvas
         trackId={track.id}
         clip={inspectedClip}
         asset={inspectedAsset}
+        assetNoteOverrides={inspectedClip ? track.noteOverrides?.[inspectedClip.assetId] : undefined}
         effectiveNoteMask={effectiveMask}
         isProcessingActive={processingActive}
+        isExpanded={isExpanded}
+        isLockedForDrag={isLockedForDrag}
         pitchPlayheadRef={pitchPlayheadRef}
         contourMetaRef={contourMetaRef}
+        onScrubFrame={onScrubFrame}
       />
 
       {/* Single Balanced Bottom Dial Row: Correction | Add Vibrato */}
-      <div className="flex items-center justify-evenly gap-4 pt-0.5">
+      <div className="flex items-center justify-evenly gap-4 pt-0.5 shrink-0">
         {/* Left Group: Subtle Correction */}
         <div className="flex items-center gap-5">
           <Dial
@@ -308,7 +405,7 @@ export const PitchInspector: React.FC<PitchInspectorProps> = ({
             step={1}
             defaultValue={80}
             size={44}
-            dimmed={controlsDimmed || pitch.strength === 0}
+            dimmed={controlsDimmed || (pitch.strength === 0 && clipOverrideCount === 0)}
             formatValue={(v) => `${Math.round(v)}ms`}
             onChange={(v) => updateTrackPitch(track.id, { glideMs: v })}
             onDragStart={beginTransaction}

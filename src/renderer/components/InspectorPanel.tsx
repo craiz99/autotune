@@ -1,4 +1,4 @@
-import React from 'react'
+import React, { useCallback, useState } from 'react'
 import { useDawStore } from '../../store/dawStore'
 import { PitchInspector } from './PitchInspector'
 import type { ContourPlayheadMeta } from './PitchContourCanvas'
@@ -11,6 +11,7 @@ export interface InspectorPanelProps {
   contourMetaRef: React.MutableRefObject<ContourPlayheadMeta | null>
   grReadoutRef: React.MutableRefObject<HTMLSpanElement | null>
   grBarRef: React.MutableRefObject<HTMLDivElement | null>
+  onScrubFrame?: () => void
 }
 
 export const InspectorPanel: React.FC<InspectorPanelProps> = ({
@@ -20,37 +21,53 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   contourMetaRef,
   grReadoutRef,
   grBarRef,
+  onScrubFrame,
 }) => {
   const selectedTrack = useDawStore(
     (s) => s.project.tracks.find((t) => t.id === s.selectedTrackId) ?? s.project.tracks[0] ?? null,
   )
+  const [isPitchExpanded, setIsPitchExpanded] = useState(false)
+
+  const handleTogglePitchExpand = useCallback(() => {
+    setIsPitchExpanded((prev) => !prev)
+  }, [])
 
   return (
     <footer
       data-testid="inspector-panel"
+      data-expanded={isPitchExpanded ? 'true' : 'false'}
       className="shrink-0 px-3.5 py-2.5 border-t"
       style={{
-        height: 'var(--inspector-height)',
+        height: isPitchExpanded ? 'min(420px, 52vh)' : 'var(--inspector-height)',
         backgroundColor: 'var(--bg-canvas)',
         borderColor: 'var(--border-hairline)',
+        transition: 'height 140ms cubic-bezier(0.2, 0, 0, 1)',
       }}
     >
       <div
-        className="w-full h-full rounded-[4px] border px-4 py-3"
+        className="w-full h-full rounded-[4px] border px-4 py-3 overflow-hidden"
         style={{
           backgroundColor: 'var(--bg-surface)',
           borderColor: 'var(--border-hairline)',
         }}
       >
         {selectedTrack ? (
-          <div className="grid h-full min-w-0" style={{ gridTemplateColumns: 'minmax(0, 1.32fr) 1px minmax(0, 1fr)', gap: '16px' }}>
-            <PitchInspector
-              track={selectedTrack}
-              liveNoteRef={liveNoteRef}
-              liveCentsRef={liveCentsRef}
-              pitchPlayheadRef={pitchPlayheadRef}
-              contourMetaRef={contourMetaRef}
-            />
+          <div
+            className="grid h-full min-w-0"
+            style={{ gridTemplateColumns: 'minmax(0, 1.32fr) 1px minmax(0, 1fr)', gap: '16px' }}
+          >
+            <div className="min-w-0 h-full overflow-hidden">
+              <PitchInspector
+                track={selectedTrack}
+                isExpanded={isPitchExpanded}
+                onToggleExpand={handleTogglePitchExpand}
+                liveNoteRef={liveNoteRef}
+                liveCentsRef={liveCentsRef}
+                pitchPlayheadRef={pitchPlayheadRef}
+                contourMetaRef={contourMetaRef}
+                onScrubFrame={onScrubFrame}
+              />
+            </div>
 
             <div
               aria-hidden="true"
@@ -58,11 +75,13 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
               style={{ backgroundColor: 'var(--border-hairline)' }}
             />
 
-            <ToneStrip
-              track={selectedTrack}
-              grReadoutRef={grReadoutRef}
-              grBarRef={grBarRef}
-            />
+            <div className="min-w-0 h-full overflow-hidden">
+              <ToneStrip
+                track={selectedTrack}
+                grReadoutRef={grReadoutRef}
+                grBarRef={grBarRef}
+              />
+            </div>
           </div>
         ) : (
           <div
@@ -74,7 +93,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
               color: 'var(--ink-muted)',
             }}
           >
-            ADD A TRACK TO INSPECT PITCH CORRECTION &amp; TONE STRIP
+            ADD A LAYER TO INSPECT PITCH CORRECTION &amp; TONE STRIP
           </div>
         )}
       </div>

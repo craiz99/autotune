@@ -412,4 +412,217 @@ describe('dawStore', () => {
     expect(useDawStore.getState().selectedTrackId).toBe(trackId)
     expect(useDawStore.getState().selectedClipId).toBeNull()
   })
+
+  it('atomically creates, selects, and auto-arms a new vocal layer in 1 Undo step', () => {
+    const initialLeadId = useDawStore.getState().project.tracks[0].id
+    expect(useDawStore.getState().project.tracks[0].recordArmed).toBe(true)
+    expect(useDawStore.getState().past).toHaveLength(0)
+
+    const newLayerId = useDawStore.getState().addTrack('vocal', undefined, { autoArm: true })
+    expect(newLayerId).not.toBeNull()
+
+    const afterAdd = useDawStore.getState()
+    expect(afterAdd.past).toHaveLength(1)
+    expect(afterAdd.selectedTrackId).toBe(newLayerId)
+    expect(afterAdd.selectedClipId).toBeNull()
+    expect(afterAdd.project.tracks).toHaveLength(3)
+    expect(afterAdd.project.tracks.find((t) => t.id === initialLeadId)?.recordArmed).toBe(false)
+    expect(afterAdd.project.tracks.find((t) => t.id === newLayerId)?.recordArmed).toBe(true)
+
+    // Single Undo step removes the new layer AND restores recordArmed on Lead Vocal
+    expect(useDawStore.getState().undo()).toBe(true)
+    const afterUndo = useDawStore.getState()
+    expect(afterUndo.project.tracks).toHaveLength(2)
+    expect(afterUndo.project.tracks.find((t) => t.id === initialLeadId)?.recordArmed).toBe(true)
+
+    // Single Redo step restores the new armed layer and disarms Lead Vocal
+    expect(useDawStore.getState().redo()).toBe(true)
+    const afterRedo = useDawStore.getState()
+    expect(afterRedo.project.tracks).toHaveLength(3)
+    expect(afterRedo.project.tracks.find((t) => t.id === initialLeadId)?.recordArmed).toBe(false)
+    expect(afterRedo.project.tracks.find((t) => t.id === newLayerId)?.recordArmed).toBe(true)
+
+    // autoArm does NOT arm backing tracks or disarm existing vocal tracks
+    const backingId = useDawStore.getState().addTrack('backing', '04 PAD', { autoArm: true })
+    expect(backingId).not.toBeNull()
+    const afterBacking = useDawStore.getState()
+    expect(afterBacking.project.tracks.find((t) => t.id === backingId)?.recordArmed).toBe(false)
+    expect(afterBacking.project.tracks.find((t) => t.id === newLayerId)?.recordArmed).toBe(true)
+  })
+
+  it('sets, deduplicates/replaces overlapping, and clears note overrides atomically while preserving adjacent intervals', () => {
+    const trackId = useDawStore.getState().project.tracks[0].id
+    const asset = makeAsset('asset-ov01', 6)
+    useDawStore.getState().addClip(trackId, makeClip('c1', asset.id, 0, 6), asset)
+    const pastBefore = useDawStore.getState().past.length
+
+    // Insert unsorted + adjacent intervals [1.0, 1.5) and [0.5, 1.0)
+    useDawStore
+      .getState()
+      .setTrackNoteOverride(trackId, asset.id, { startSec: 1.0, endSec: 1.5, targetMidi: 67 })
+    useDawStore
+      .getState()
+      .setTrackNoteOverride(trackId, asset.id, { startSec: 0.5, endSec: 1.0, targetMidi: 64 })
+
+    let overrides = useDawStore.getState().project.tracks[0].noteOverrides?.[asset.id]
+    expect(overrides).toEqual([
+      { startSec: 0.5, endSec: 1.0, targetMidi: 64 },
+      { startSec: 1.0, endSec: 1.5, targetMidi: 67 },
+    ])
+    expect(useDawStore.getState().past).toHaveLength(pastBefore + 2)
+
+    // Overlapping replacement [0.9, 1.2) replaces BOTH [0.5, 1.0) and [1.0, 1.5) in 1 Undo step
+    useDawStore
+      .getState()
+      .setTrackNoteOverride(trackId, asset.id, { startSec: 0.9, endSec: 1.2, targetMidi: 69 })
+    overrides = useDawStore.getState().project.tracks[0].noteOverrides?.[asset.id]
+    expect(overrides).toEqual([{ startSec: 0.9, endSec: 1.2, targetMidi: 69 }])
+    expect(useDawStore.getState().past).toHaveLength(pastBefore + 3)
+
+    // Setting the exact same override again is a no-op (no duplicate Undo entry)
+    useDawStore
+      .getState()
+      .setTrackNoteOverride(trackId, asset.id, { startSec: 0.9, endSec: 1.2, targetMidi: 69 })
+    expect(useDawStore.getState().past).toHaveLength(pastBefore + 3)
+
+    // Blocked while recording or counting in
+    useDawStore.getState().setRecording(true)
+    useDawStore
+      .getState()
+      .setTrackNoteOverride(trackId, asset.id, { startSec: 2.0, endSec: 2.5, targetMidi: 72 })
+    useDawStore.getState().clearTrackNoteOverride(trackId, asset.id, 0.9, 1.2)
+    expect(useDawStore.getState().project.tracks[0].noteOverrides?.[asset.id]).toEqual([
+      { startSec: 0.9, endSec: 1.2, targetMidi: 69 },
+    ])
+    useDawStore.getState().setRecording(false)
+
+    // Clear removes the override and deletes the empty asset key cleanly
+    useDawStore.getState().clearTrackNoteOverride(trackId, asset.id, 0.9, 1.2)
+    expect(useDawStore.getState().project.tracks[0].noteOverrides).toBeUndefined()
+
+    // Single Undo restores [0.9, 1.2)
+    expect(useDawStore.getState().undo()).toBe(true)
+    expect(useDawStore.getState().project.tracks[0].noteOverrides?.[asset.id]).toEqual([
+      { startSec: 0.9, endSec: 1.2, targetMidi: 69 },
+    ])
+  })
+
+  it('scopes resetClipNoteOverrides strictly to the inspected clip asset window', () => {
+    const trackId = useDawStore.getState().project.tracks[0].id
+    const asset = makeAsset('asset-ov02', 6)
+    useDawStore.getState().addClip(trackId, makeClip('c1', asset.id, 0, 6), asset)
+
+    // Three overrides: two inside [0, 3), one inside [3, 6)
+    useDawStore
+      .getState()
+      .setTrackNoteOverride(trackId, asset.id, { startSec: 0.5, endSec: 1.0, targetMidi: 62 })
+    useDawStore
+      .getState()
+      .setTrackNoteOverride(trackId, asset.id, { startSec: 2.0, endSec: 2.5, targetMidi: 65 })
+    useDawStore
+      .getState()
+      .setTrackNoteOverride(trackId, asset.id, { startSec: 4.0, endSec: 4.5, targetMidi: 69 })
+
+    const pastBeforeReset = useDawStore.getState().past.length
+    useDawStore.getState().resetClipNoteOverrides(trackId, asset.id, 0, 3)
+
+    expect(useDawStore.getState().past).toHaveLength(pastBeforeReset + 1)
+    expect(useDawStore.getState().project.tracks[0].noteOverrides?.[asset.id]).toEqual([
+      { startSec: 4.0, endSec: 4.5, targetMidi: 69 },
+    ])
+
+    // Single Undo restores both cleared overrides
+    expect(useDawStore.getState().undo()).toBe(true)
+    expect(useDawStore.getState().project.tracks[0].noteOverrides?.[asset.id]).toHaveLength(3)
+  })
+
+  it('migrates overlapping noteOverrides on cross-track moveClip and prunes orphaned overrides on deleteClip', () => {
+    const [t1, t2] = useDawStore.getState().project.tracks
+    const asset = makeAsset('asset-mig1', 6)
+    useDawStore.getState().addClip(t1.id, makeClip('c1', asset.id, 0, 6), asset)
+
+    // Split into [0, 3) (trimStart=0, dur=3) and [3, 6) (trimStart=3, dur=3)
+    const rightClipId = useDawStore.getState().splitClipAt(t1.id, 'c1', 3)!
+    expect(rightClipId).not.toBeNull()
+
+    // Override on left half [0.5, 1.2) and right half [3.5, 4.2)
+    useDawStore
+      .getState()
+      .setTrackNoteOverride(t1.id, asset.id, { startSec: 0.5, endSec: 1.2, targetMidi: 64 })
+    useDawStore
+      .getState()
+      .setTrackNoteOverride(t1.id, asset.id, { startSec: 3.5, endSec: 4.2, targetMidi: 67 })
+
+    // Move right half clip to Track 2
+    expect(useDawStore.getState().moveClip(t1.id, rightClipId, 3, t2.id)).toBe(true)
+
+    const tracksAfterMove = useDawStore.getState().project.tracks
+    const srcTrack = tracksAfterMove.find((t) => t.id === t1.id)!
+    const dstTrack = tracksAfterMove.find((t) => t.id === t2.id)!
+
+    // Track 1 keeps only left half's override; Track 2 receives right half's override
+    expect(srcTrack.noteOverrides?.[asset.id]).toEqual([
+      { startSec: 0.5, endSec: 1.2, targetMidi: 64 },
+    ])
+    expect(dstTrack.noteOverrides?.[asset.id]).toEqual([
+      { startSec: 3.5, endSec: 4.2, targetMidi: 67 },
+    ])
+
+    // Deleting the moved clip on Track 2 prunes Track 2's orphaned noteOverrides[assetId]
+    expect(useDawStore.getState().deleteClip(t2.id, rightClipId)).toBe(true)
+    const dstAfterDelete = useDawStore.getState().project.tracks.find((t) => t.id === t2.id)!
+    expect(dstAfterDelete.noteOverrides).toBeUndefined()
+  })
+
+  it('preserves adjacent contiguous 48 kHz and 44.1 kHz note overrides on clearTrackNoteOverride and resetClipNoteOverrides', () => {
+    const trackId = useDawStore.getState().project.tracks[0].id
+    const asset = makeAsset('asset-48k-boundary', 4)
+    useDawStore.getState().addClip(trackId, makeClip('c1', asset.id, 0, 4), asset)
+
+    // Two contiguous 48 kHz YIN note events sharing boundary 0.51291768 (rounds UP to 0.513)
+    const noteAStart = 0.1
+    const boundary48k = 0.51291768
+    const noteBEnd = 0.9
+
+    useDawStore
+      .getState()
+      .setTrackNoteOverride(trackId, asset.id, { startSec: noteAStart, endSec: boundary48k, targetMidi: 64 })
+    useDawStore
+      .getState()
+      .setTrackNoteOverride(trackId, asset.id, { startSec: boundary48k, endSec: noteBEnd, targetMidi: 67 })
+
+    expect(useDawStore.getState().project.tracks[0].noteOverrides?.[asset.id]).toEqual([
+      { startSec: 0.1, endSec: 0.513, targetMidi: 64 },
+      { startSec: 0.513, endSec: 0.9, targetMidi: 67 },
+    ])
+
+    // Clearing Note B using raw DetectedNoteEvent bounds MUST preserve Note A!
+    useDawStore.getState().clearTrackNoteOverride(trackId, asset.id, boundary48k, noteBEnd)
+    expect(useDawStore.getState().project.tracks[0].noteOverrides?.[asset.id]).toEqual([
+      { startSec: 0.1, endSec: 0.513, targetMidi: 64 },
+    ])
+
+    // Also verify resetClipNoteOverrides scoped to [boundary48k, 4.0] preserves Note A
+    useDawStore
+      .getState()
+      .setTrackNoteOverride(trackId, asset.id, { startSec: boundary48k, endSec: noteBEnd, targetMidi: 69 })
+    useDawStore.getState().resetClipNoteOverrides(trackId, asset.id, boundary48k, 4.0)
+    expect(useDawStore.getState().project.tracks[0].noteOverrides?.[asset.id]).toEqual([
+      { startSec: 0.1, endSec: 0.513, targetMidi: 64 },
+    ])
+
+    // 44.1 kHz round-down boundary (1.512417 -> 1.512): clearing Note C preserves Note D
+    const boundary44k = 1.512417
+    useDawStore
+      .getState()
+      .setTrackNoteOverride(trackId, asset.id, { startSec: 1.1, endSec: boundary44k, targetMidi: 62 })
+    useDawStore
+      .getState()
+      .setTrackNoteOverride(trackId, asset.id, { startSec: boundary44k, endSec: 1.9, targetMidi: 65 })
+    useDawStore.getState().clearTrackNoteOverride(trackId, asset.id, 1.1, boundary44k)
+    expect(useDawStore.getState().project.tracks[0].noteOverrides?.[asset.id]).toEqual([
+      { startSec: 0.1, endSec: 0.513, targetMidi: 64 },
+      { startSec: 1.512, endSec: 1.9, targetMidi: 65 },
+    ])
+  })
 })

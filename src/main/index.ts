@@ -110,6 +110,11 @@ function buildApplicationMenu(): Menu {
           click: () => sendMenuAction('new-project'),
         },
         {
+          label: 'New Vocal Layer',
+          accelerator: 'CmdOrCtrl+Shift+N',
+          click: () => sendMenuAction('new-vocal-layer'),
+        },
+        {
           label: 'Open Project…',
           accelerator: 'CmdOrCtrl+O',
           click: () => sendMenuAction('open-project'),

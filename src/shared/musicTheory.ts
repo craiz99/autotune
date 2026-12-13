@@ -1,4 +1,12 @@
-import type { EffectivePitchParams, NoteClass, PitchSettings, Project, ScaleId, Track } from './types'
+import type {
+  EffectivePitchParams,
+  NoteClass,
+  NoteTargetOverride,
+  PitchSettings,
+  Project,
+  ScaleId,
+  Track,
+} from './types'
 
 export const NOTE_NAMES: readonly string[] = [
   'C',
@@ -75,11 +83,49 @@ export function getEffectiveNoteMask(
   return buildScaleMask(key, scale)
 }
 
+export function canonicalizeNoteOverrides(
+  raw: readonly NoteTargetOverride[] | undefined,
+): NoteTargetOverride[] {
+  if (!raw || raw.length === 0) return []
+  const cleaned: NoteTargetOverride[] = []
+  for (const ov of raw) {
+    if (
+      !Number.isFinite(ov.startSec) ||
+      !Number.isFinite(ov.endSec) ||
+      !Number.isFinite(ov.targetMidi)
+    ) {
+      continue
+    }
+    const startSec = Math.max(0, Math.round(ov.startSec * 1000) / 1000)
+    const endSec = Math.max(startSec, Math.round(ov.endSec * 1000) / 1000)
+    if (endSec <= startSec) continue
+    cleaned.push({
+      startSec,
+      endSec,
+      targetMidi: Math.round(clamp(ov.targetMidi, 24, 108)),
+    })
+  }
+  cleaned.sort((a, b) => a.startSec - b.startSec || a.endSec - b.endSec)
+  // Deduplicate/prevent overlaps defensively
+  const nonOverlapping: NoteTargetOverride[] = []
+  for (const ov of cleaned) {
+    const prev = nonOverlapping[nonOverlapping.length - 1]
+    if (prev && ov.startSec < prev.endSec) {
+      nonOverlapping[nonOverlapping.length - 1] = ov
+    } else {
+      nonOverlapping.push(ov)
+    }
+  }
+  return nonOverlapping
+}
+
 export function getEffectivePitchParams(
   project: Pick<Project, 'projectKey' | 'projectScale'>,
-  track: Pick<Track, 'pitch'>,
+  track: Pick<Track, 'pitch' | 'noteOverrides'>,
+  assetId?: string,
 ): EffectivePitchParams {
   const p = track.pitch
+  const rawOverrides = assetId ? track.noteOverrides?.[assetId] : undefined
   return {
     enabled: p.enabled,
     bypassed: p.bypassed,
@@ -90,19 +136,32 @@ export function getEffectivePitchParams(
     addVibratoDepthCents: clamp(p.addVibratoDepthCents, 0, 80),
     addVibratoRateHz: clamp(p.addVibratoRateHz, 4.0, 7.5),
     addVibratoOnsetMs: clamp(p.addVibratoOnsetMs, 0, 500),
+    noteOverrides: canonicalizeNoteOverrides(rawOverrides),
   }
 }
 
 export function isPitchProcessingActive(params: EffectivePitchParams): boolean {
   if (!params.enabled || params.bypassed) return false
-  return params.strength > 0 || params.addVibratoDepthCents > 0
+  const hasOverrides = (params.noteOverrides?.length ?? 0) > 0
+  return params.strength > 0 || params.addVibratoDepthCents > 0 || hasOverrides
+}
+
+export function isDryPitchHash(hash: string): boolean {
+  return hash === 'dry' || hash.startsWith('dry:')
 }
 
 export function hashPitchSettings(params: EffectivePitchParams): string {
-  if (!isPitchProcessingActive(params)) {
-    return 'dry'
-  }
   const maskBits = params.noteMask.map((b) => (b ? '1' : '0')).join('')
+  const overrides = canonicalizeNoteOverrides(params.noteOverrides)
+  const ovPart =
+    overrides.length > 0
+      ? overrides
+          .map((o) => `${Math.round(o.startSec * 1000)}-${Math.round(o.endSec * 1000)}=${o.targetMidi}`)
+          .join(',')
+      : ''
+  if (!isPitchProcessingActive(params)) {
+    return ovPart ? `dry:${maskBits}:${ovPart}` : `dry:${maskBits}`
+  }
   return [
     maskBits,
     Math.round(params.strength * 1000),
@@ -111,6 +170,7 @@ export function hashPitchSettings(params: EffectivePitchParams): string {
     Math.round(params.addVibratoDepthCents * 10),
     Math.round(params.addVibratoRateHz * 100),
     Math.round(params.addVibratoOnsetMs),
+    ovPart,
   ].join(':')
 }
 

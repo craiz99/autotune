@@ -36,7 +36,7 @@ export const ToneStrip: React.FC<ToneStripProps> = ({
   return (
     <section
       aria-label="Tone Strip"
-      className="flex flex-col justify-between gap-2.5 min-w-0 h-full"
+      className="flex flex-col justify-start gap-3 min-w-0 h-full overflow-hidden"
     >
       {/* Top Header Row */}
       <div className="flex items-center justify-between gap-2">
@@ -241,7 +241,7 @@ export const ToneStrip: React.FC<ToneStripProps> = ({
 
       {/* Subtle architectural footer legend */}
       <div
-        className="flex items-center justify-between pt-1 border-t tabular"
+        className="mt-auto flex items-center justify-between pt-1 border-t tabular shrink-0"
         style={{
           borderColor: 'var(--bg-subtle)',
           fontSize: '8.5px',

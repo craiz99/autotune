@@ -229,6 +229,16 @@ input:focus-visible,
   background: var(--ink-secondary);
 }
 
+/* Hide native scrollbar on synchronized auxiliary scrollers (e.g. Timeline track headers) */
+.sw-no-scrollbar {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.sw-no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
 /* Swiss section label */
 .sw-section-label {
   font-size: 10px;
@@ -293,3 +303,39 @@ input:focus-visible,
   justify-content: center;
   pointer-events: none;
 }
+
+/* Tactile Swiss Red playhead handle inside sticky ruler */
+.playhead-cap .playhead-cap__svg {
+  transition: transform 90ms ease, filter 90ms ease;
+  transform-origin: center bottom;
+}
+
+.playhead-cap:hover .playhead-cap__svg {
+  transform: scale(1.08);
+}
+
+.playhead-cap:focus-visible {
+  outline: 1.5px solid var(--ink-primary);
+  outline-offset: 1px;
+  border-radius: 2px;
+}
+
+/* Keyboard-focusable pitch editor canvas */
+.pitch-editor-canvas:focus-visible {
+  outline: 1.5px solid var(--ink-primary);
+  outline-offset: -1.5px;
+}
+
+/* Screen-reader only helper */
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border-width: 0;
+}
+
