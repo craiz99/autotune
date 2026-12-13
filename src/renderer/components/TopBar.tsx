@@ -4,13 +4,12 @@ import { NOTE_NAMES, SCALE_DEFINITIONS } from '../../shared/musicTheory'
 import type { MicDiagnosticsState, NoteClass, ScaleId, TimeSignature } from '../../shared/types'
 import { useDawStore } from '../../store/dawStore'
 import { MicPopover } from './MicPopover'
+import { importAudioFromDialog, importAudioFromFile } from '../utils/importAudio'
 
 export interface TopBarProps {
   timecodeRef: React.MutableRefObject<HTMLSpanElement | null>
   micMeterElsRef: React.MutableRefObject<Map<number, HTMLDivElement>>
 }
-
-const MAX_IMPORT_BYTES = 500 * 1024 * 1024
 
 export const TopBar: React.FC<TopBarProps> = ({ timecodeRef, micMeterElsRef }) => {
   const bpm = useDawStore((s) => s.project.bpm)
@@ -33,7 +32,6 @@ export const TopBar: React.FC<TopBarProps> = ({ timecodeRef, micMeterElsRef }) =
   const setCountInEnabled = useDawStore((s) => s.setCountInEnabled)
   const setExportModalOpen = useDawStore((s) => s.setExportModalOpen)
   const setMicPopoverOpen = useDawStore((s) => s.setMicPopoverOpen)
-  const setActiveBanner = useDawStore((s) => s.setActiveBanner)
 
   const [bpmDraft, setBpmDraft] = useState(String(bpm))
   const [micDiag, setMicDiag] = useState<MicDiagnosticsState>(() => audioEngine.getMicDiagnostics())
@@ -96,46 +94,13 @@ export const TopBar: React.FC<TopBarProps> = ({ timecodeRef, micMeterElsRef }) =
 
   const handleImportClick = async (e: React.MouseEvent<HTMLButtonElement>) => {
     e.currentTarget.blur()
-    if (isRecording || isCountingIn) return
-    if (window.intonApi?.openAudioFileDialog) {
-      try {
-        const res = await window.intonApi.openAudioFileDialog()
-        if (res.canceled) return
-        if (res.error) {
-          setActiveBanner({ type: 'error', message: res.error })
-          return
-        }
-        if (res.name && res.data) {
-          await audioEngine.importAudioBuffer(res.name, res.data)
-        }
-      } catch (err) {
-        setActiveBanner({
-          type: 'error',
-          message: `Import failed: ${err instanceof Error ? err.message : String(err)}`,
-        })
-      }
-      return
-    }
-    fileInputRef.current?.click()
+    await importAudioFromDialog(fileInputRef)
   }
 
   const handleFallbackFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0]
     e.target.value = ''
-    if (!file) return
-    if (file.size > MAX_IMPORT_BYTES) {
-      setActiveBanner({ type: 'error', message: 'Audio file exceeds 500 MB limit.' })
-      return
-    }
-    try {
-      const buf = await file.arrayBuffer()
-      await audioEngine.importAudioBuffer(file.name, buf)
-    } catch (err) {
-      setActiveBanner({
-        type: 'error',
-        message: `Import failed: ${err instanceof Error ? err.message : String(err)}`,
-      })
-    }
+    await importAudioFromFile(file)
   }
 
   const isBusyRecording = isRecording || isCountingIn

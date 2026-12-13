@@ -266,7 +266,7 @@ describe('pitchContour & added vibrato', () => {
     expect(natVibDuck).toBeLessThan(0.15)
   })
 
-  it('applies exact 0.0c linear correction up to ±4.5 st (including +2.0 st) and smoothly saturates at ±6.0 st', () => {
+  it('applies exact 0.0c linear correction up to ±6.0 st (including ±5.0 st) and smoothly saturates at ±7.5 st', () => {
     const fs = 48000
     const hopSamples = 240
     const numFrames = 80
@@ -315,30 +315,350 @@ describe('pitchContour & added vibrato', () => {
     expect(errAt2StCents).toBeLessThan(1e-4)
     expect(Math.abs(detail2st.correctedMidi[40] - 62.0) * 100).toBeLessThan(1e-4)
 
-    // 2. +4.5 st correction (57.5 -> 62.0): still on exact linear segment (0.0c error)
-    const detail45st = computePitchContourDetailed(
-      makeFlatAnalysis(57.5),
+    // 2. +5.0 st and +6.0 st corrections: still on exact linear segment (0.0c error)
+    const detail5st = computePitchContourDetailed(
+      makeFlatAnalysis(57.0),
       makeParams({ noteMask: maskD, strength: 1.0, glideMs: 10, vibratoPreserve: 0 }),
     )
-    expect(Math.abs(detail45st.totalDelta[40] - 4.5) * 100).toBeLessThan(1e-4)
+    expect(Math.abs(detail5st.totalDelta[40] - 5.0) * 100).toBeLessThan(1e-4)
 
-    // 3. Large +5.9 st correction (56.1 -> 62.0): enters smooth shoulder, strictly < 6.0 st and > 5.2 st
+    const detail6st = computePitchContourDetailed(
+      makeFlatAnalysis(56.0),
+      makeParams({
+        noteMask: maskD,
+        strength: 1.0,
+        glideMs: 10,
+        vibratoPreserve: 0,
+        noteOverrides: [{ startSec: 0, endSec: 1.0, targetMidi: 62 }],
+      }),
+    )
+    expect(Math.abs(detail6st.totalDelta[40] - 6.0) * 100).toBeLessThan(1e-4)
+
+    // 3. Large +8.0 st override (56.0 -> 64.0):
+    //    enters smooth tanh shoulder, strictly < 7.5 st and > 7.0 st
+    const analysisPos = makeFlatAnalysis(56.0)
     const detailPosSat = computePitchContourDetailed(
-      makeFlatAnalysis(56.1),
-      makeParams({ noteMask: maskD, strength: 1.0, glideMs: 10, vibratoPreserve: 0 }),
+      analysisPos,
+      makeParams({
+        noteMask: maskD,
+        strength: 1.0,
+        glideMs: 10,
+        vibratoPreserve: 0,
+        noteOverrides: [{ startSec: 0, endSec: 1.0, targetMidi: 64 }],
+      }),
     )
-    const expectedPos = 4.5 + 1.5 * Math.tanh((5.9 - 4.5) / 1.5)
+    const expectedPos = 6.0 + 1.5 * Math.tanh((8.0 - 6.0) / 1.5)
     expect(Math.abs(detailPosSat.totalDelta[40] - expectedPos)).toBeLessThan(1e-4)
-    expect(detailPosSat.totalDelta[40]).toBeGreaterThan(5.2)
-    expect(detailPosSat.totalDelta[40]).toBeLessThan(6.0)
+    expect(detailPosSat.totalDelta[40]).toBeGreaterThan(7.0)
+    expect(detailPosSat.totalDelta[40]).toBeLessThan(7.5)
 
-    // 4. Large -5.9 st correction (67.9 -> 62.0): symmetric smooth shoulder, strictly > -6.0 st
+    // 4. Symmetric -8.0 st override (68.0 -> 60.0): smooth negative shoulder, strictly > -7.5 st
+    const analysisNeg = makeFlatAnalysis(68.0)
     const detailNegSat = computePitchContourDetailed(
-      makeFlatAnalysis(67.9),
-      makeParams({ noteMask: maskD, strength: 1.0, glideMs: 10, vibratoPreserve: 0 }),
+      analysisNeg,
+      makeParams({
+        noteMask: maskD,
+        strength: 1.0,
+        glideMs: 10,
+        vibratoPreserve: 0,
+        noteOverrides: [{ startSec: 0, endSec: 1.0, targetMidi: 60 }],
+      }),
     )
     expect(Math.abs(detailNegSat.totalDelta[40] + expectedPos)).toBeLessThan(1e-4)
-    expect(detailNegSat.totalDelta[40]).toBeLessThan(-5.2)
-    expect(detailNegSat.totalDelta[40]).toBeGreaterThan(-6.0)
+    expect(detailNegSat.totalDelta[40]).toBeLessThan(-7.0)
+    expect(detailNegSat.totalDelta[40]).toBeGreaterThan(-7.5)
+  })
+
+  it('lands manual note overrides within ±3c of targetMidi at strength = 0 and strength = 0.55 while preserving vibrato', () => {
+    const fs = 48000
+    // Sung at E4 + 25c (64.25) with ±45c natural vibrato @ 5.0 Hz (integer cycles over 1.2s & [0.2s, 1.0s])
+    const dry = synthVibratoVowel(64.25, 45, 5.0, 1.2, fs, 'a')
+    const analysis = analyzeAudio([dry], fs)
+    expect(analysis.baseNotes!.length).toBe(1)
+    const note = analysis.baseNotes![0]
+    const override = { startSec: note.startSec, endSec: note.endSec, targetMidi: 67 } // drag to G4
+
+    const extractMid = (arr: Float32Array) => {
+      const vals: number[] = []
+      for (let i = 0; i < analysis.frameCentersSec.length; i++) {
+        const t = analysis.frameCentersSec[i]
+        if (t >= 0.2 && t <= 1.0 && analysis.voiced[i] === 1) {
+          vals.push(arr[i])
+        }
+      }
+      return vals
+    }
+
+    const extractAll = (arr: Float32Array) => {
+      const vals: number[] = []
+      for (let i = note.startFrame; i <= note.endFrame; i++) {
+        if (analysis.voiced[i] === 1) vals.push(arr[i])
+      }
+      return vals
+    }
+
+    const meanOf = (xs: number[]) => xs.reduce((a, b) => a + b, 0) / xs.length
+    const stdOf = (xs: number[]) => {
+      const m = meanOf(xs)
+      return Math.sqrt(xs.reduce((a, x) => a + (x - m) * (x - m), 0) / xs.length)
+    }
+
+    const rawStd = stdOf(extractMid(analysis.rawMidi))
+
+    // 1. At strength = 0: 100% coarse shift lands on G4 (67.0) within ±3c, and vibrato is 100% preserved!
+    const detailStr0 = computePitchContourDetailed(
+      analysis,
+      makeParams({
+        strength: 0,
+        glideMs: 80,
+        vibratoPreserve: 0.7,
+        noteOverrides: [override],
+      }),
+    )
+    expect(detailStr0.detectedNotes[0].overrideMidi).toBe(67)
+    expect(detailStr0.detectedNotes[0].effectiveTargetMidi).toBe(67)
+    const mid0 = extractMid(detailStr0.correctedMidi)
+    expect(Math.abs(meanOf(extractAll(detailStr0.correctedMidi)) - 67.0) * 100).toBeLessThan(3.0)
+    expect(Math.abs(meanOf(mid0) - 67.0) * 100).toBeLessThan(3.0)
+    expect(stdOf(mid0)).toBeCloseTo(rawStd, 2)
+
+    // 2. At default strength = 0.55: still lands on G4 (67.0) within ±3c (NOT halfway at +1.5 st), keeping natural vibrato
+    const detailStr55 = computePitchContourDetailed(
+      analysis,
+      makeParams({
+        strength: 0.55,
+        glideMs: 80,
+        vibratoPreserve: 0.7,
+        noteOverrides: [override],
+      }),
+    )
+    const mid55 = extractMid(detailStr55.correctedMidi)
+    expect(Math.abs(meanOf(extractAll(detailStr55.correctedMidi)) - 67.0) * 100).toBeLessThan(3.0)
+    expect(Math.abs(meanOf(mid55) - 67.0) * 100).toBeLessThan(3.0)
+    expect(stdOf(mid55)).toBeGreaterThan(rawStd * 0.75)
+  })
+
+  it('renders ±5 st manual overrides with 0.0c soft-clip detuning', () => {
+    const fs = 48000
+    const dry = synthSteadyVowel(64.0, 0.8, fs, 'a')
+    const analysis = analyzeAudio([dry], fs)
+    const note = analysis.baseNotes![0]
+
+    const up5 = computePitchContourDetailed(
+      analysis,
+      makeParams({
+        strength: 0.55,
+        glideMs: 50,
+        noteOverrides: [{ startSec: note.startSec, endSec: note.endSec, targetMidi: 69 }],
+      }),
+    )
+    const down5 = computePitchContourDetailed(
+      analysis,
+      makeParams({
+        strength: 0.55,
+        glideMs: 50,
+        noteOverrides: [{ startSec: note.startSec, endSec: note.endSec, targetMidi: 59 }],
+      }),
+    )
+
+    const midVals = (arr: Float32Array) => {
+      const xs: number[] = []
+      for (let i = 0; i < analysis.frameCentersSec.length; i++) {
+        const t = analysis.frameCentersSec[i]
+        if (t >= 0.25 && t <= 0.55 && analysis.voiced[i] === 1) xs.push(arr[i])
+      }
+      return xs
+    }
+    const mean = (xs: number[]) => xs.reduce((a, b) => a + b, 0) / xs.length
+
+    expect(Math.abs(mean(midVals(up5.correctedMidi)) - 69.0) * 100).toBeLessThan(1.0)
+    expect(Math.abs(mean(midVals(down5.correctedMidi)) - 59.0) * 100).toBeLessThan(1.0)
+  })
+
+  it('isolates override boundaries with zero hysteresis bleed and minimal glide bleed to adjacent notes', () => {
+    const fs = 48000
+    const hopSamples = 240
+    // 1. Hysteresis isolation:
+    //    C Major has C4 (60) and D4 (62); midpoint is 61.0.
+    //    Note 1 (frames 0..79): sung at 60.0, overridden to D4 (62).
+    //    Note 2 (frames 80..159): sung at 60.95 (closer to C4=60, but within 15c hysteresis of D4=62 if prevAutoTarget leaked!).
+    const numFrames = 160
+    const frameCentersSec = new Float32Array(numFrames)
+    const rawMidi = new Float32Array(numFrames)
+    const voiced = new Uint8Array(numFrames)
+    const voicingConfidence = new Float32Array(numFrames)
+    const rms = new Float32Array(numFrames)
+    for (let i = 0; i < numFrames; i++) {
+      frameCentersSec[i] = (i * hopSamples + 512) / fs
+      rawMidi[i] = i < 80 ? 60.0 : 60.95
+      voiced[i] = 1
+      voicingConfidence[i] = 0.99
+      rms[i] = 0.3
+    }
+    const synAnalysis = {
+      sampleRate: fs,
+      hopSamples,
+      windowSamples: 1024,
+      frameCentersSec,
+      rawMidi,
+      voiced,
+      voicingConfidence,
+      rms,
+      analysisMarks: new Float64Array(0),
+      voicedSegments: [
+        { startFrame: 0, endFrame: numFrames - 1, startSample: 0, endSample: numFrames * hopSamples },
+      ],
+    }
+
+    const splitSec = 0.5 * (frameCentersSec[79] + frameCentersSec[80])
+    const hystDetail = computePitchContourDetailed(
+      synAnalysis,
+      makeParams({
+        noteMask: buildScaleMask(0, 'major'),
+        strength: 1.0,
+        glideMs: 200,
+        noteOverrides: [{ startSec: 0, endSec: splitSec, targetMidi: 62 }],
+      }),
+    )
+
+    // Note 2 must target C4 (60) from its very first frame (zero hysteresis bleed from Note 1's D4 override!)
+    expect(hystDetail.targetMidi[80]).toBe(60)
+    expect(hystDetail.targetMidi[120]).toBe(60)
+
+    // 2. Glide isolation on a legato vocal step with high glideMs = 200ms:
+    //    Note 1 = C4 (60) overridden +3 st to D#4 (63); Note 2 = E4 (64) not overridden, strength = 0
+    const legato = synthLegatoStep(60, 64, 0.5, 1.0, fs, 15, 'a')
+    const analysis = analyzeAudio([legato], fs)
+    expect(analysis.baseNotes!.length).toBe(2)
+    const firstNote = analysis.baseNotes![0]
+    const glideDetail = computePitchContourDetailed(
+      analysis,
+      makeParams({
+        strength: 0,
+        glideMs: 200,
+        noteOverrides: [{ startSec: firstNote.startSec, endSec: firstNote.endSec, targetMidi: 63 }],
+      }),
+    )
+
+    // In the middle of Note 2 (t = 0.70..0.90s), even with glideMs = 200ms, bleed from the +3 st override is < 3c
+    let maxBleedCents = 0
+    for (let i = 0; i < analysis.frameCentersSec.length; i++) {
+      const t = analysis.frameCentersSec[i]
+      if (t >= 0.7 && t <= 0.9 && analysis.voiced[i] === 1) {
+        const bleedCents = Math.abs(glideDetail.totalDelta[i]) * 100
+        if (bleedCents > maxBleedCents) maxBleedCents = bleedCents
+      }
+    }
+    expect(maxBleedCents).toBeLessThan(3.0)
+  })
+
+  it('resets steady-note addVibrato cleanly across manual override transitions even when strength = 0', () => {
+    const fs = 48000
+    // Steady C4 held for 1.6s; manual override shifts [0.80s, 1.60s] up to E4 (64) while strength = 0
+    const dry = synthSteadyVowel(60, 1.6, fs, 'a')
+    const analysis = analyzeAudio([dry], fs)
+    const detail = computePitchContourDetailed(
+      analysis,
+      makeParams({
+        strength: 0,
+        glideMs: 50,
+        addVibratoDepthCents: 50,
+        addVibratoRateHz: 5.5,
+        addVibratoOnsetMs: 200,
+        noteOverrides: [{ startSec: 0.8, endSec: 1.65, targetMidi: 64 }],
+      }),
+    )
+
+    let maxBefore = 0
+    let minAfterEdge = 1
+    let maxRebloom = 0
+    for (let i = 0; i < analysis.frameCentersSec.length; i++) {
+      const t = analysis.frameCentersSec[i]
+      if (t >= 0.55 && t <= 0.75) maxBefore = Math.max(maxBefore, detail.vibEnv[i])
+      if (t >= 0.88 && t <= 1.02) minAfterEdge = Math.min(minAfterEdge, detail.vibEnv[i])
+      if (t >= 1.32 && t <= 1.48) maxRebloom = Math.max(maxRebloom, detail.vibEnv[i])
+    }
+
+    expect(maxBefore).toBeGreaterThan(0.85)
+    expect(minAfterEdge).toBeLessThan(0.25)
+    expect(maxRebloom).toBeGreaterThan(0.8)
+
+    // Smooth vibDelta continuity across the manual override boundary
+    let maxFrameJumpCents = 0
+    for (let i = 1; i < detail.vibDelta.length; i++) {
+      if (analysis.voiced[i] === 1 && analysis.voiced[i - 1] === 1) {
+        const jump = Math.abs(detail.vibDelta[i] - detail.vibDelta[i - 1]) * 100
+        if (jump > maxFrameJumpCents) maxFrameJumpCents = jump
+      }
+    }
+    expect(maxFrameJumpCents).toBeLessThan(15)
+  })
+
+  it('safely handles degenerate sampleRate/hopSamples, out-of-bounds segments, and NaN frames without poisoning', () => {
+    const numFrames = 80
+    const hopSamples = 240
+    const fs = 48000
+    const makeSynthetic = (sampleRate: number, hop: number) => {
+      const frameCentersSec = new Float32Array(numFrames)
+      const rawMidi = new Float32Array(numFrames)
+      const voiced = new Uint8Array(numFrames)
+      const voicingConfidence = new Float32Array(numFrames)
+      const rms = new Float32Array(numFrames)
+      for (let i = 0; i < numFrames; i++) {
+        frameCentersSec[i] = (i * hopSamples + 512) / fs
+        rawMidi[i] = 60.25
+        voiced[i] = 1
+        voicingConfidence[i] = 0.99
+        rms[i] = 0.3
+      }
+      return {
+        sampleRate,
+        hopSamples: hop,
+        windowSamples: 1024,
+        frameCentersSec,
+        rawMidi,
+        voiced,
+        voicingConfidence,
+        rms,
+        analysisMarks: new Float64Array(0),
+        voicedSegments: [
+          { startFrame: -5, endFrame: numFrames + 10, startSample: 0, endSample: numFrames * hopSamples },
+        ],
+      }
+    }
+
+    // Degenerate sampleRate / hopSamples must not OOM or produce NaN deltas
+    const badSr = computePitchContourDetailed(
+      makeSynthetic(0, hopSamples),
+      makeParams({ strength: 1.0, addVibratoDepthCents: 30 }),
+    )
+    expect(badSr.totalDelta.every((v) => v === 0)).toBe(true)
+
+    const badHop = computePitchContourDetailed(
+      makeSynthetic(fs, 0),
+      makeParams({ strength: 1.0, addVibratoDepthCents: 30 }),
+    )
+    expect(badHop.totalDelta.every((v) => v === 0)).toBe(true)
+
+    // Mid-segment NaN rawMidi frame inside an out-of-bounds clamped segment must not poison subsequent frames
+    const withNan = makeSynthetic(fs, hopSamples)
+    withNan.rawMidi[0] = Number.NaN
+    withNan.rawMidi[20] = Number.NaN
+    const detail = computePitchContourDetailed(
+      withNan,
+      makeParams({ strength: 1.0, glideMs: 40, addVibratoDepthCents: 30, addVibratoOnsetMs: 50 }),
+    )
+    expect(Number.isNaN(detail.correctedMidi[0])).toBe(true)
+    expect(Number.isNaN(detail.correctedMidi[20])).toBe(true)
+    expect(detail.totalDelta[20]).toBe(0)
+    for (let i = 1; i < numFrames; i++) {
+      if (i === 20) continue
+      expect(Number.isFinite(detail.correctedMidi[i])).toBe(true)
+      expect(Number.isFinite(detail.totalDelta[i])).toBe(true)
+      expect(Number.isFinite(detail.vibDuck[i])).toBe(true)
+      expect(Number.isFinite(detail.vibEnv[i])).toBe(true)
+    }
+    expect(Math.abs(detail.correctedMidi[40] - 60.0)).toBeLessThan(0.5)
   })
 })
+

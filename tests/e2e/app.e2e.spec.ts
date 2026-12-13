@@ -86,22 +86,106 @@ test('End-to-end Electron fake-mic recording, subtle pitch correction, added vib
     const currentUrl = page.url()
     expect(currentUrl.startsWith('inton://app/')).toBe(true)
 
-    // 2. Quick visual capture of the Demo Session + Mic Popover + 1080x680 fit check
+    // 2. Quick visual capture of the Demo Session + Expanded Pitch Editor + 1080x680 fit check
     await page.getByTestId('btn-load-demo').click()
     await expect(page.getByTestId('timeline-clip')).toHaveCount(2, { timeout: 10_000 })
-    // Allow pitchWorker to render the demo vocal contour
-    await page.waitForTimeout(800)
-    await page.screenshot({ path: join(screenshotDir, 'e2e_demo_workspace.png') })
+    // Allow pitchWorker to render the demo vocal contour & detected note blocks
+    await page.waitForTimeout(900)
+    await page.screenshot({ path: join(screenshotDir, 'e2e_v2_demo_workspace.png') })
 
-    // Verify minWidth (1080x680) fits the entire TopBar including EXPORT WAV with zero clipping
+    // Test Expand Pitch Editor toggle & capture expanded screenshot
+    await page.getByTestId('btn-pitch-expand').click()
+    await expect(page.getByTestId('inspector-panel')).toHaveAttribute('data-expanded', 'true')
+    await page.waitForTimeout(250)
+    await page.screenshot({ path: join(screenshotDir, 'e2e_v2_pitch_editor_expanded.png') })
+
+    // Verify minWidth (1080x680) fits TopBar EXPORT WAV + expanded Pitch Editor with OVERRIDE + RESET (1) + COMPACT visible
+    await page.getByTestId('pitch-use-project-key').click()
+    await expect(page.getByTestId('pitch-override-scale')).toBeVisible()
+    const demoPitchCanvas = page.getByTestId('pitch-contour-canvas').locator('canvas')
+    await demoPitchCanvas.focus()
+    await page.keyboard.press('ArrowRight')
+    await page.keyboard.press('ArrowUp')
+    await expect(page.getByTestId('btn-reset-notes')).toBeVisible({ timeout: 5000 })
+
     await page.setViewportSize({ width: 1080, height: 680 })
     await page.waitForTimeout(150)
     const exportBtnBox = await page.getByTestId('btn-export').boundingBox()
     expect(exportBtnBox).not.toBeNull()
     expect((exportBtnBox?.x ?? 0) + (exportBtnBox?.width ?? 0)).toBeLessThanOrEqual(1080)
-    await page.screenshot({ path: join(screenshotDir, 'e2e_min_viewport_1080.png') })
+
+    const pitchSectionBox = await page.locator('section[aria-label="Pitch Correction"]').boundingBox()
+    const resetNotesBox = await page.getByTestId('btn-reset-notes').boundingBox()
+    const expandBtnBox = await page.getByTestId('btn-pitch-expand').boundingBox()
+    const overrideScaleBox = await page.getByTestId('pitch-override-scale').boundingBox()
+    expect(pitchSectionBox).not.toBeNull()
+    expect(resetNotesBox).not.toBeNull()
+    expect(expandBtnBox).not.toBeNull()
+    expect(overrideScaleBox).not.toBeNull()
+    if (pitchSectionBox && resetNotesBox && expandBtnBox && overrideScaleBox) {
+      const pitchRight = pitchSectionBox.x + pitchSectionBox.width + 1
+      expect(overrideScaleBox.x + overrideScaleBox.width).toBeLessThanOrEqual(pitchRight)
+      expect(resetNotesBox.x + resetNotesBox.width).toBeLessThanOrEqual(pitchRight)
+      expect(expandBtnBox.x + expandBtnBox.width).toBeLessThanOrEqual(pitchRight)
+    }
+
+    // Verify playhead cap is completely unclipped inside lanes scroll viewport at t=0
+    const lanesBox = await page.getByTestId('timeline-lanes-scroll').boundingBox()
+    const initialCapBox = await page.getByTestId('timeline-playhead-cap').boundingBox()
+    expect(lanesBox).not.toBeNull()
+    expect(initialCapBox).not.toBeNull()
+    if (lanesBox && initialCapBox) {
+      expect(initialCapBox.x).toBeGreaterThanOrEqual(lanesBox.x)
+    }
+
+    await page.screenshot({ path: join(screenshotDir, 'e2e_v2_min_viewport_1080.png') })
+
+    // Clean up demo override & scale override before continuing
+    await page.getByTestId('btn-reset-notes').click()
+    await expect(page.getByTestId('btn-reset-notes')).toBeHidden({ timeout: 5000 })
+    await page.getByTestId('pitch-use-project-key').click()
     await page.setViewportSize({ width: 1360, height: 840 })
     await page.waitForTimeout(150)
+
+    // Test Inline "+ VOCAL" Add Layer row -> auto-arms new layer & 1-step Undo removes it cleanly
+    await page.getByTestId('btn-add-track').click()
+    await expect(page.getByTestId('track-header-2')).toBeVisible()
+    await expect(page.getByTestId('track-arm-2')).toHaveAttribute('aria-pressed', 'true')
+    const modKey = process.platform === 'darwin' ? 'Meta' : 'Control'
+    await page.keyboard.press(`${modKey}+z`)
+    await expect(page.getByTestId('track-header-2')).toHaveCount(0)
+
+    // Test Tactile Playhead Cap drag scrubbing on ruler & Pitch Editor mini-ruler
+    const capBox = await page.getByTestId('timeline-playhead-cap').boundingBox()
+    expect(capBox).not.toBeNull()
+    if (capBox) {
+      await page.mouse.move(capBox.x + capBox.width / 2, capBox.y + capBox.height / 2)
+      await page.mouse.down()
+      await page.mouse.move(capBox.x + capBox.width / 2 + 176, capBox.y + capBox.height / 2, {
+        steps: 6,
+      })
+      await expect(page.getByTestId('scrub-timecode-pill')).toBeVisible()
+      await page.mouse.up()
+    }
+    const scrubbedTc = await page.getByTestId('timecode-display').innerText()
+    expect(scrubbedTc).not.toBe('00:00.00')
+
+    // Click right edge (~92%) of Pitch Editor mini-ruler to verify 100% of strip is unblocked for scrubbing
+    const miniRulerBox = await page.getByTestId('pitch-mini-ruler').boundingBox()
+    expect(miniRulerBox).not.toBeNull()
+    if (miniRulerBox) {
+      await page.mouse.click(
+        miniRulerBox.x + miniRulerBox.width * 0.92,
+        miniRulerBox.y + miniRulerBox.height / 2,
+      )
+    }
+    const miniScrubTc = await page.getByTestId('timecode-display').innerText()
+    expect(miniScrubTc).not.toBe('00:00.00')
+    expect(miniScrubTc).not.toBe(scrubbedTc)
+
+    // Collapse expanded inspector back for standard flow
+    await page.getByTestId('btn-pitch-expand').click()
+    await expect(page.getByTestId('inspector-panel')).toHaveAttribute('data-expanded', 'false')
 
     // Open Mic Diagnostics popover and capture screenshot, then close
     await page.getByTestId('btn-mic').click()
@@ -111,14 +195,10 @@ test('End-to-end Electron fake-mic recording, subtle pitch correction, added vib
     await page.getByTestId('btn-mic').click()
     await expect(page.getByTestId('mic-popover')).toBeHidden()
 
-    // 3. Reset to a clean project via New Project menu action for isolated fake-mic recording verification
+    // 3. Reset to a clean project by clearing demo clips so Track 1 starts completely empty at t=0
     await electronApp.evaluate(({ dialog }) => {
       dialog.showMessageBox = (async () => ({ response: 0, checkboxChecked: false })) as typeof dialog.showMessageBox
     })
-    await page.evaluate(() => {
-      // Clear demo clips cleanly using Undo (single loadDemo action) or delete tracks
-    })
-    // Delete both demo clips cleanly so Track 1 starts completely empty at t=0
     const deleteAllClips = async () => {
       const clips = page.getByTestId('timeline-clip')
       while ((await clips.count()) > 0) {
@@ -133,7 +213,6 @@ test('End-to-end Electron fake-mic recording, subtle pitch correction, added vib
     await page.getByTestId('track-header-0').click()
     await page.getByTestId('btn-rtz').click()
 
-    // Disable count-in if active
     const countInBtn = page.getByTestId('btn-countin')
     if ((await countInBtn.getAttribute('aria-pressed')) === 'true') {
       await countInBtn.click()
@@ -144,13 +223,11 @@ test('End-to-end Electron fake-mic recording, subtle pitch correction, added vib
     await page.waitForTimeout(1800)
     await page.getByTestId('btn-stop').click()
 
-    // Verify recorded clip appeared on timeline
     await expect(page.getByTestId('timeline-clip')).toHaveCount(1, { timeout: 10_000 })
 
-    // 5. Configure Pitch Correction (Scale C Major, Strength ~80%, Add Vibrato ~30c) & Tone Strip
+    // 5. Configure Pitch Correction + Test Interactive Note-Target Override (+2 st -> D4 = 62.00)
     await page.getByTestId('pitch-mode-scale').click()
 
-    // Check current Strength / Vibrato and dial cleanly via aria-valuenow
     const strengthDial = page.getByTestId('pitch-strength')
     await strengthDial.focus()
     for (let i = 0; i < 6; i++) {
@@ -159,15 +236,26 @@ test('End-to-end Electron fake-mic recording, subtle pitch correction, added vib
       await page.keyboard.press('ArrowUp')
     }
 
-    const vibDepthDial = page.getByTestId('pitch-add-vib-depth')
-    await vibDepthDial.focus()
-    for (let i = 0; i < 12; i++) {
-      const val = Number(await vibDepthDial.getAttribute('aria-valuenow'))
-      if (val >= 28) break
-      await page.keyboard.press('ArrowUp')
-    }
+    // Wait for pitchWorker to finish initial analysis & base note segmentation
+    await page.waitForTimeout(1000)
 
-    // Wait for pitchWorker to finish rendering corrected audio + contour
+    // Focus interactive Pitch Contour canvas -> select detected C4 note -> nudge up +2 semitones to D4!
+    const pitchCanvas = page.getByTestId('pitch-contour-canvas').locator('canvas')
+    await pitchCanvas.focus()
+    await page.keyboard.press('ArrowRight')
+    await page.keyboard.press('ArrowUp')
+    await page.keyboard.press('ArrowUp')
+    await expect(page.getByTestId('btn-reset-notes')).toBeVisible({ timeout: 5000 })
+
+    // Verify Backspace on focused Pitch Editor resets the note override WITHOUT deleting the clip!
+    await page.keyboard.press('Backspace')
+    await expect(page.getByTestId('btn-reset-notes')).toBeHidden({ timeout: 5000 })
+    await expect(page.getByTestId('timeline-clip')).toHaveCount(1)
+
+    // Re-apply +2 semitones (C4 -> D4 = MIDI 62.00) so we verify manual note target override acoustically on WAV export!
+    await page.keyboard.press('ArrowUp')
+    await page.keyboard.press('ArrowUp')
+    await expect(page.getByTestId('btn-reset-notes')).toBeVisible({ timeout: 5000 })
     await page.waitForTimeout(1000)
 
     // Adjust Tone Strip (Warmth +1.5dB)
@@ -185,7 +273,7 @@ test('End-to-end Electron fake-mic recording, subtle pitch correction, added vib
     expect(tcText).not.toBe('00:00.00')
     await page.getByTestId('btn-stop').click()
 
-    // 7. Save & Reopen `.inton` project file (with main-process dialog stubbed)
+    // 7. Save & Reopen `.inton` project file (verifying noteOverrides persist through `.inton`!)
     console.log('[e2e] step 7: save/open .inton')
     await electronApp.evaluate(({ dialog }, targetPath) => {
       dialog.showSaveDialog = (async () => ({
@@ -199,13 +287,12 @@ test('End-to-end Electron fake-mic recording, subtle pitch correction, added vib
       .poll(() => existsSync(projectSavePath), { timeout: 10_000 })
       .toBe(true)
 
-    // Verify saved `.inton` is a valid STORE ZIP containing project.json + WAV asset
     const zipEntries = readStoreZip(new Uint8Array(readFileSync(projectSavePath)))
     expect(zipEntries.has('project.json')).toBe(true)
     const wavAssetEntries = [...zipEntries.keys()].filter((k) => k.startsWith('assets/') && k.endsWith('.wav'))
     expect(wavAssetEntries.length).toBeGreaterThanOrEqual(1)
 
-    // Reopen saved `.inton` project and verify clip restores
+    // Reopen saved `.inton` project and verify clip + note override restore intact!
     await electronApp.evaluate(({ dialog }, targetPath) => {
       dialog.showOpenDialog = (async () => ({
         canceled: false,
@@ -215,9 +302,10 @@ test('End-to-end Electron fake-mic recording, subtle pitch correction, added vib
 
     await page.getByTestId('btn-open').click()
     await expect(page.getByTestId('timeline-clip')).toHaveCount(1, { timeout: 10_000 })
+    await expect(page.getByTestId('btn-reset-notes')).toBeVisible({ timeout: 5000 })
     await page.waitForTimeout(1000)
 
-    // 8. Export Stereo WAV and verify pitch correction acoustically with YIN!
+    // 8. Export Stereo WAV and verify manual D4 (62.00) note target override acoustically with YIN!
     console.log('[e2e] step 8: export WAV')
     await electronApp.evaluate(({ dialog }, targetPath) => {
       dialog.showSaveDialog = (async () => ({
@@ -237,7 +325,6 @@ test('End-to-end Electron fake-mic recording, subtle pitch correction, added vib
       .poll(() => existsSync(exportWavPath), { timeout: 10_000 })
       .toBe(true)
 
-    // Decode exported stereo WAV in Node and verify non-silent, finite, pitch-corrected vocal!
     console.log('[e2e] step 8c: decoding WAV + running YIN')
     const exportedBytes = new Uint8Array(readFileSync(exportWavPath))
     const decoded = decodeWav(exportedBytes)
@@ -257,7 +344,7 @@ test('End-to-end Electron fake-mic recording, subtle pitch correction, added vib
     expect(nonFiniteCount).toBe(0)
     expect(peak).toBeGreaterThan(0.05)
 
-    // Analyze voiced pitch across the middle [25%..75%] of the recorded clip region (first ~1.5s)
+    // Analyze voiced pitch across middle [25%..75%] of recorded clip region
     const clipEndSample = Math.min(mono.length, Math.round(1.5 * decoded.sampleRate))
     const yin = analyzeYin(mono.subarray(0, clipEndSample), decoded.sampleRate)
     const voicedMidis: number[] = []
@@ -270,11 +357,11 @@ test('End-to-end Electron fake-mic recording, subtle pitch correction, added vib
     }
     expect(voicedMidis.length).toBeGreaterThan(20)
 
-    // Input was 59.55 (-45 cents flat of C4=60.00). At ~80% strength, corrected median should land within ±14c of 60.00!
+    // Input was 59.55 (-45c C4), manually overridden +2 st to D4 (62.00) -> median should land squarely on D4 within ±14c!
     const medMidi = median(voicedMidis)
-    const errorCentsFromC4 = Math.abs(medMidi - 60.0) * 100
-    console.log(`[e2e] exported median MIDI=${medMidi.toFixed(3)}, error from C4=${errorCentsFromC4.toFixed(1)}c`)
-    expect(errorCentsFromC4).toBeLessThan(14)
+    const errorCentsFromD4 = Math.abs(medMidi - 62.0) * 100
+    console.log(`[e2e] exported median MIDI=${medMidi.toFixed(3)}, error from D4(62.0)=${errorCentsFromD4.toFixed(1)}c`)
+    expect(errorCentsFromD4).toBeLessThan(14)
 
     // 9. Assert zero runtime console/page errors
     expect(pageErrors).toEqual([])

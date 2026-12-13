@@ -1,5 +1,6 @@
 import { computePitchContour } from '../dsp/pitchContour'
 import { analyzeAudio, renderPitchCorrected } from '../dsp/pitchPipeline'
+import { isDryPitchHash } from '../shared/musicTheory'
 import type {
   EffectivePitchParams,
   PitchAnalysisResult,
@@ -123,7 +124,7 @@ workerScope.onmessage = (event: MessageEvent<PitchWorkerRequest>) => {
         analysisCache.set(key, analysis)
       }
 
-      if (msg.contourOnly || msg.pitchHash === 'dry') {
+      if (msg.contourOnly || isDryPitchHash(msg.pitchHash)) {
         const contour = computePitchContour(analysis, msg.params)
         const response: PitchWorkerResponse = {
           type: 'rendered',

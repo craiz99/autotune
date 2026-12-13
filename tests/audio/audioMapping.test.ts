@@ -1,11 +1,17 @@
 import { describe, expect, it, vi } from 'vitest'
-import { computeLatencyCompensation } from '../../src/audio/audioEngine'
+import { AudioEngine, computeLatencyCompensation } from '../../src/audio/audioEngine'
 import { getMetronomeGrid, MetronomeScheduler } from '../../src/audio/metronome'
 import { MicInputManager } from '../../src/audio/micInputManager'
 import { dbToLinear, mapCompressorParams } from '../../src/audio/trackStrip'
-import { getEffectivePitchParams, hashPitchSettings } from '../../src/shared/musicTheory'
+import {
+  getEffectivePitchParams,
+  hashPitchSettings,
+  isDryPitchHash,
+  isPitchProcessingActive,
+} from '../../src/shared/musicTheory'
 import { createDefaultPitchSettings } from '../../src/shared/types'
 import type { EffectivePitchParams, Project, Track } from '../../src/shared/types'
+import { useDawStore } from '../../src/store/dawStore'
 
 describe('mapCompressorParams', () => {
   it('maps amount=0 to strict unity bypass', () => {
@@ -334,18 +340,65 @@ describe('hashPitchSettings uniqueness', () => {
     }
   }
 
-  it('returns "dry" when pitch processing is disabled, bypassed, or both strength and vibrato depth are 0', () => {
-    expect(hashPitchSettings(makeParams({ enabled: false }))).toBe('dry')
-    expect(hashPitchSettings(makeParams({ bypassed: true }))).toBe('dry')
-    expect(hashPitchSettings(makeParams({ strength: 0, addVibratoDepthCents: 0 }))).toBe('dry')
+  it('returns "dry:<mask>" when pitch processing is disabled, bypassed, or strength/vibrato/overrides are all inactive', () => {
+    const hDisabled = hashPitchSettings(makeParams({ enabled: false }))
+    const hBypassed = hashPitchSettings(makeParams({ bypassed: true }))
+    const hZero = hashPitchSettings(
+      makeParams({ strength: 0, addVibratoDepthCents: 0, noteOverrides: [] }),
+    )
+
+    expect(isDryPitchHash('dry')).toBe(true)
+    expect(isDryPitchHash(hDisabled)).toBe(true)
+    expect(isDryPitchHash(hBypassed)).toBe(true)
+    expect(isDryPitchHash(hZero)).toBe(true)
+    expect(hDisabled).toMatch(/^dry:[01]{12}$/)
+    expect(hBypassed).toBe(hDisabled)
+    expect(hZero).toBe(hDisabled)
+
+    // Changing noteMask while dry produces a distinct dry:<mask> hash so contour targets refresh
+    const altMask = [...makeParams().noteMask]
+    altMask[1] = !altMask[1]
+    const hDryAltMask = hashPitchSettings(
+      makeParams({ strength: 0, addVibratoDepthCents: 0, noteOverrides: [], noteMask: altMask }),
+    )
+    expect(isDryPitchHash(hDryAltMask)).toBe(true)
+    expect(hDryAltMask).not.toBe(hZero)
   })
 
-  it('produces distinct hashes when added vibrato is active even if strength is 0', () => {
+  it('produces distinct non-dry hashes when added vibrato or noteOverrides are active even if strength is 0', () => {
     const hVibOnly = hashPitchSettings(makeParams({ strength: 0, addVibratoDepthCents: 30 }))
-    expect(hVibOnly).not.toBe('dry')
+    expect(isDryPitchHash(hVibOnly)).toBe(false)
+
+    const ovParams = makeParams({
+      strength: 0,
+      addVibratoDepthCents: 0,
+      noteOverrides: [{ startSec: 0.5, endSec: 1.0, targetMidi: 67 }],
+    })
+    expect(isPitchProcessingActive(ovParams)).toBe(true)
+    const hOvOnly = hashPitchSettings(ovParams)
+    expect(isDryPitchHash(hOvOnly)).toBe(false)
+
+    // Canonicalization: unsorted overrides and sub-millisecond float noise hash deterministically
+    const hCanonA = hashPitchSettings(
+      makeParams({
+        noteOverrides: [
+          { startSec: 1.5002, endSec: 2.0001, targetMidi: 69 },
+          { startSec: 0.5004, endSec: 1.0003, targetMidi: 64 },
+        ],
+      }),
+    )
+    const hCanonB = hashPitchSettings(
+      makeParams({
+        noteOverrides: [
+          { startSec: 0.5, endSec: 1.0, targetMidi: 64 },
+          { startSec: 1.5, endSec: 2.0, targetMidi: 69 },
+        ],
+      }),
+    )
+    expect(hCanonA).toBe(hCanonB)
   })
 
-  it('produces unique hashes for every pitch and added-vibrato parameter dimension', () => {
+  it('produces unique hashes for every pitch, added-vibrato, and noteOverrides dimension', () => {
     const base = makeParams()
     const baseHash = hashPitchSettings(base)
 
@@ -360,6 +413,10 @@ describe('hashPitchSettings uniqueness', () => {
       ['addVibratoDepthCents', { ...base, addVibratoDepthCents: 35 }],
       ['addVibratoRateHz', { ...base, addVibratoRateHz: 6.0 }],
       ['addVibratoOnsetMs', { ...base, addVibratoOnsetMs: 280 }],
+      [
+        'noteOverrides',
+        { ...base, noteOverrides: [{ startSec: 0.25, endSec: 0.75, targetMidi: 67 }] },
+      ],
     ]
 
     const hashes = new Set<string>([baseHash])
@@ -369,5 +426,68 @@ describe('hashPitchSettings uniqueness', () => {
       expect(hashes.has(h), `${label} hash collided with another variant`).toBe(false)
       hashes.add(h)
     }
+  })
+})
+
+describe('AudioEngine zero-glitch scrubbing & audition guards', () => {
+  it('updates telemetry.playheadSec without store mutations during scrubTo and commits idempotently on endScrub', () => {
+    useDawStore.getState().setRecording(false)
+    useDawStore.getState().setCountingIn(false)
+    useDawStore.getState().newProject()
+    useDawStore.getState().setPlayheadSec(1.0)
+
+    const engine = new AudioEngine()
+    expect(engine.telemetry.isScrubbing).toBe(false)
+
+    engine.beginScrub()
+    expect(engine.telemetry.isScrubbing).toBe(true)
+
+    engine.scrubTo(3.25)
+    expect(engine.telemetry.playheadSec).toBeCloseTo(3.25, 6)
+    // Store playheadSec must NOT churn during drag
+    expect(useDawStore.getState().playheadSec).toBeCloseTo(1.0, 6)
+
+    // Negative values clamp to 0
+    engine.scrubTo(-5)
+    expect(engine.telemetry.playheadSec).toBe(0)
+
+    engine.endScrub(4.5)
+    expect(engine.telemetry.isScrubbing).toBe(false)
+    expect(engine.telemetry.playheadSec).toBeCloseTo(4.5, 6)
+    expect(useDawStore.getState().playheadSec).toBeCloseTo(4.5, 6)
+
+    // Second idempotent endScrub call (e.g. lostpointercapture after pointerup) must be a no-op
+    engine.endScrub(9.9)
+    expect(engine.telemetry.playheadSec).toBeCloseTo(4.5, 6)
+    expect(useDawStore.getState().playheadSec).toBeCloseTo(4.5, 6)
+
+    // Blocked while recording
+    useDawStore.getState().setRecording(true)
+    engine.beginScrub()
+    expect(engine.telemetry.isScrubbing).toBe(false)
+    engine.scrubTo(8.0)
+    expect(engine.telemetry.playheadSec).toBeCloseTo(4.5, 6)
+    useDawStore.getState().setRecording(false)
+    engine.dispose()
+  })
+
+  it('guards warmUpAudition and auditionPitchMidi while recording or counting in', () => {
+    useDawStore.getState().newProject()
+    const engine = new AudioEngine()
+
+    useDawStore.getState().setRecording(true)
+    // Must cleanly no-op without trying to instantiate AudioContext in Node test env
+    expect(() => engine.warmUpAudition()).not.toThrow()
+    expect(() => engine.auditionPitchMidi(69)).not.toThrow()
+    useDawStore.getState().setRecording(false)
+
+    useDawStore.getState().setCountingIn(true)
+    expect(() => engine.warmUpAudition()).not.toThrow()
+    expect(() => engine.auditionPitchMidi(69)).not.toThrow()
+    useDawStore.getState().setCountingIn(false)
+
+    // Non-finite MIDI must no-op cleanly
+    expect(() => engine.auditionPitchMidi(Number.NaN)).not.toThrow()
+    engine.dispose()
   })
 })

@@ -3,7 +3,9 @@ import { generateRoomIR } from '../dsp/impulseResponse'
 import {
   getEffectivePitchParams,
   hashPitchSettings,
+  isDryPitchHash,
   isPitchProcessingActive,
+  midiToHz,
   midiToNoteName,
 } from '../shared/musicTheory'
 import {
@@ -51,6 +53,7 @@ export interface AudioTelemetry {
   liveRecordingDurationSec: number
   liveRecordingTrackId: string | null
   isAudioActive: boolean
+  isScrubbing: boolean
 }
 
 export interface LatencyCompensationResult {
@@ -89,6 +92,18 @@ interface ActivePlaybackSource {
   clip: Clip
   src: AudioBufferSourceNode
   gain: GainNode
+}
+
+interface ActiveAuditionVoice {
+  osc1: OscillatorNode
+  osc2: OscillatorNode
+  gain1: GainNode
+  gain2: GainNode
+  envGain: GainNode
+  cleanupTimer: ReturnType<typeof setTimeout> | null
+  canceling: boolean
+  cleaned: boolean
+  cleanup: () => void
 }
 
 type RecorderWorkletEvent =
@@ -152,6 +167,7 @@ export class AudioEngine {
     liveRecordingDurationSec: 0,
     liveRecordingTrackId: null,
     isAudioActive: false,
+    isScrubbing: false,
   }
 
   private readonly bufferPool = new AudioBufferPool()
@@ -171,13 +187,18 @@ export class AudioEngine {
   private silentSinkGain: GainNode | null = null
   private connectedMicStream: MediaStream | null = null
 
-  // Playback state
+  // Playback & Scrubbing state
   private activeSources = new Set<ActivePlaybackSource>()
   private originSongSec = 0
   private originAudioTime = 0
   private lastMetronomeKey = ''
   private transportGen = 0
   private contextInitPromise: Promise<AudioContext> | null = null
+  private scrubWasPlaying = false
+
+  // Soft Reference Pitch Audition state
+  private auditionGen = 0
+  private activeAuditionVoices = new Set<ActiveAuditionVoice>()
 
   // Recording state
   private isStartingRecord = false
@@ -193,7 +214,7 @@ export class AudioEngine {
   private pitchWorker: Worker | null = null
   private workerRespawnCount = 0
   private nextJobId = 1
-  private trackRevisions = new Map<string, number>()
+  private keyRevisions = new Map<string, number>() // `${trackId}:${assetId}` -> revision
   private trackDebounceTimers = new Map<string, ReturnType<typeof setTimeout>>()
   private renderingKeys = new Map<string, number>() // `${trackId}:${assetId}` -> revision
   private lastSubmittedHash = new Map<string, string>() // `${trackId}:${assetId}` -> pitchHash
@@ -300,8 +321,11 @@ export class AudioEngine {
   dispose(): void {
     this.transportGen++
     this.contextInitPromise = null
+    this.telemetry.isScrubbing = false
+    this.scrubWasPlaying = false
     this.stopTelemetryPump()
     this.stopAllSources()
+    this.stopAllAuditionVoices(false)
     this.metronome.stopAll()
 
     for (const timer of this.trackDebounceTimers.values()) {
@@ -317,6 +341,7 @@ export class AudioEngine {
     this.queuedRenderKeys.clear()
     this.analyzedWorkerAssets.clear()
     this.renderingKeys.clear()
+    this.keyRevisions.clear()
 
     this.unsubscribeStore?.()
     this.unsubscribeStore = null
@@ -359,6 +384,7 @@ export class AudioEngine {
         this.queuedRenderKeys.clear()
         this.renderingKeys.clear()
         this.analyzedWorkerAssets.clear()
+        this.lastSubmittedHash.clear()
         this.notifyPitchUpdateSubscribers()
 
         if (this.pitchWorker === worker) {
@@ -376,6 +402,7 @@ export class AudioEngine {
   }
 
   private teardownAudioGraph(): void {
+    this.stopAllAuditionVoices(false)
     for (const strip of this.trackStrips.values()) {
       strip.disconnect()
     }
@@ -411,6 +438,9 @@ export class AudioEngine {
   }
 
   private async ensureAudioContextCreated(): Promise<AudioContext> {
+    if (this.contextInitPromise) {
+      return this.contextInitPromise
+    }
     if (!this.ctx || this.ctx.state === 'closed') {
       return this.createAudioContextGraph()
     }
@@ -485,10 +515,15 @@ export class AudioEngine {
 
   private async rebuildAudioContextInternal(): Promise<AudioContext> {
     const stateBefore = useDawStore.getState()
-    const wasPlaying = stateBefore.isPlaying && !stateBefore.isRecording && !stateBefore.isCountingIn
+    const wasPlaying =
+      stateBefore.isPlaying &&
+      !stateBefore.isRecording &&
+      !stateBefore.isCountingIn &&
+      !this.telemetry.isScrubbing
     const resumeSongSec = this.telemetry.playheadSec
 
     this.stopAllSources()
+    this.stopAllAuditionVoices(false)
     this.metronome.stopAll()
     this.disconnectMicNodes()
     this.teardownAudioGraph()
@@ -505,7 +540,13 @@ export class AudioEngine {
     }
 
     const stateAfter = useDawStore.getState()
-    if (wasPlaying && stateAfter.isPlaying && !stateAfter.isRecording && !stateAfter.isCountingIn) {
+    if (
+      wasPlaying &&
+      stateAfter.isPlaying &&
+      !stateAfter.isRecording &&
+      !stateAfter.isCountingIn &&
+      !this.telemetry.isScrubbing
+    ) {
       this.originSongSec = resumeSongSec
       this.originAudioTime = ctx.currentTime + PLAYBACK_LOOKAHEAD_SEC
       this.scheduleAllClips(this.originSongSec, this.originAudioTime)
@@ -560,13 +601,19 @@ export class AudioEngine {
         this.telemetry.trackPeaks.delete(trackId)
         this.telemetry.trackGainReductionDb.delete(trackId)
         this.bufferPool.deleteTrackContours(trackId)
+        const prefix = `${trackId}:`
+        for (const k of this.keyRevisions.keys()) {
+          if (k.startsWith(prefix)) {
+            this.keyRevisions.delete(k)
+          }
+        }
       }
     }
   }
 
   private syncMetronomeWithStore(forceRestart = false): void {
     const state = useDawStore.getState()
-    if (!state.isPlaying || !this.ctx) {
+    if (!state.isPlaying || !this.ctx || this.telemetry.isScrubbing) {
       this.metronome.stopAll()
       this.lastMetronomeKey = ''
       return
@@ -607,6 +654,7 @@ export class AudioEngine {
   }
 
   private getCurrentSongTime(): number {
+    if (this.telemetry.isScrubbing) return this.telemetry.playheadSec
     if (!this.ctx) return this.telemetry.playheadSec
     const state = useDawStore.getState()
     if (!state.isPlaying) return state.playheadSec
@@ -624,7 +672,7 @@ export class AudioEngine {
     const dry = this.bufferPool.getDryBuffer(assetId)
     if (!dry) return null
 
-    const params = getEffectivePitchParams(project, track)
+    const params = getEffectivePitchParams(project, track, assetId)
     if (!isPitchProcessingActive(params)) {
       return dry
     }
@@ -694,7 +742,15 @@ export class AudioEngine {
 
   private reconcilePlayingClipsWithStore(prevProject: Project, nextProject: Project): void {
     const state = useDawStore.getState()
-    if (!this.ctx || !state.isPlaying || state.isRecording || state.isCountingIn) return
+    if (
+      !this.ctx ||
+      !state.isPlaying ||
+      state.isRecording ||
+      state.isCountingIn ||
+      this.telemetry.isScrubbing
+    ) {
+      return
+    }
 
     const now = this.ctx.currentTime
     const prevById = new Map<string, Track>()
@@ -833,7 +889,15 @@ export class AudioEngine {
    */
   private hotSwapPlayingSources(trackId: string, assetId: string, nextBuffer: AudioBuffer): void {
     const state = useDawStore.getState()
-    if (!this.ctx || !state.isPlaying || state.isRecording || state.isCountingIn) return
+    if (
+      !this.ctx ||
+      !state.isPlaying ||
+      state.isRecording ||
+      state.isCountingIn ||
+      this.telemetry.isScrubbing
+    ) {
+      return
+    }
     const strip = this.trackStrips.get(trackId)
     if (!strip) return
 
@@ -930,10 +994,25 @@ export class AudioEngine {
     const state = useDawStore.getState()
     if (state.isRecording || state.isCountingIn || this.isStartingRecord) return
 
+    if (this.telemetry.isScrubbing) {
+      const scrubbedSec = Math.max(
+        0,
+        Number.isFinite(this.telemetry.playheadSec) ? this.telemetry.playheadSec : 0,
+      )
+      state.setPlayheadSec(scrubbedSec)
+    }
+    this.telemetry.isScrubbing = false
+    this.scrubWasPlaying = false
+
     const myGen = ++this.transportGen
     const ctx = await this.ensureRunningContext()
     const latestState = useDawStore.getState()
-    if (myGen !== this.transportGen || latestState.isRecording || latestState.isCountingIn) {
+    if (
+      myGen !== this.transportGen ||
+      this.telemetry.isScrubbing ||
+      latestState.isRecording ||
+      latestState.isCountingIn
+    ) {
       return
     }
 
@@ -956,6 +1035,8 @@ export class AudioEngine {
       return
     }
     const currentSec = this.getCurrentSongTime()
+    this.telemetry.isScrubbing = false
+    this.scrubWasPlaying = false
     this.stopAllSources()
     this.metronome.stopAll()
     this.lastMetronomeKey = ''
@@ -974,6 +1055,8 @@ export class AudioEngine {
       void this.stopRecording()
       return
     }
+    this.telemetry.isScrubbing = false
+    this.scrubWasPlaying = false
     this.stopAllSources()
     this.metronome.stopAll()
     this.lastMetronomeKey = ''
@@ -993,12 +1076,277 @@ export class AudioEngine {
     this.telemetry.playheadSec = clamped
     state.setPlayheadSec(clamped)
 
-    if (state.isPlaying && this.ctx) {
+    if (state.isPlaying && this.ctx && !this.telemetry.isScrubbing) {
       this.originSongSec = clamped
       this.originAudioTime = this.ctx.currentTime + PLAYBACK_LOOKAHEAD_SEC
       this.scheduleAllClips(this.originSongSec, this.originAudioTime)
       this.syncMetronomeWithStore(true)
     }
+  }
+
+  // --- Zero-Glitch Scrubbing API ---
+
+  beginScrub(): void {
+    const state = useDawStore.getState()
+    if (state.isRecording || state.isCountingIn || this.isStartingRecord) return
+    if (this.telemetry.isScrubbing) return
+
+    this.scrubWasPlaying = state.isPlaying
+    this.telemetry.isScrubbing = true
+    this.transportGen++
+
+    if (this.scrubWasPlaying) {
+      this.stopAllSources()
+      this.metronome.stopAll()
+      this.lastMetronomeKey = ''
+      this.resetOutputMeters()
+    }
+  }
+
+  scrubTo(sec: number): void {
+    if (!this.telemetry.isScrubbing) return
+    const state = useDawStore.getState()
+    if (state.isRecording || state.isCountingIn || this.isStartingRecord) return
+    const clamped = Math.max(0, Number.isFinite(sec) ? sec : 0)
+    this.telemetry.playheadSec = clamped
+  }
+
+  endScrub(finalSec: number): void {
+    if (!this.telemetry.isScrubbing) return
+    const wasPlaying = this.scrubWasPlaying
+    this.telemetry.isScrubbing = false
+    this.scrubWasPlaying = false
+
+    const clamped = Math.max(
+      0,
+      Number.isFinite(finalSec) ? finalSec : this.telemetry.playheadSec,
+    )
+    const state = useDawStore.getState()
+    if (state.isRecording || state.isCountingIn || this.isStartingRecord) return
+
+    this.telemetry.playheadSec = clamped
+    state.setPlayheadSec(clamped)
+
+    if (wasPlaying && state.isPlaying) {
+      if (this.ctx && this.ctx.state === 'running') {
+        this.originSongSec = clamped
+        this.originAudioTime = this.ctx.currentTime + PLAYBACK_LOOKAHEAD_SEC
+        this.scheduleAllClips(this.originSongSec, this.originAudioTime)
+        this.syncMetronomeWithStore(true)
+        this.updateActiveFlagAndPump()
+      } else {
+        void this.play()
+      }
+    }
+  }
+
+  // --- Soft Reference Pitch Audition API ---
+
+  warmUpAudition(): void {
+    const state = useDawStore.getState()
+    if (state.isRecording || state.isCountingIn || this.isStartingRecord) return
+    if (this.ctx && this.ctx.state === 'running' && !this.contextInitPromise) return
+    void this.ensureRunningContext().catch(() => undefined)
+  }
+
+  auditionPitchMidi(midi: number): void {
+    const state = useDawStore.getState()
+    if (state.isRecording || state.isCountingIn || this.isStartingRecord) return
+    if (!Number.isFinite(midi)) return
+
+    const gen = ++this.auditionGen
+    if (this.ctx && this.ctx.state === 'running' && !this.contextInitPromise) {
+      this.fireAuditionVoice(this.ctx, midi)
+      return
+    }
+
+    void this.ensureRunningContext()
+      .then((ctx) => {
+        if (gen !== this.auditionGen) return
+        const latest = useDawStore.getState()
+        if (latest.isRecording || latest.isCountingIn || this.isStartingRecord) return
+        if (this.ctx !== ctx || ctx.state !== 'running') return
+        this.fireAuditionVoice(ctx, midi)
+      })
+      .catch(() => undefined)
+  }
+
+  private cancelAuditionVoice(
+    voice: ActiveAuditionVoice,
+    ctx: AudioContext | null,
+    smooth: boolean,
+  ): void {
+    if (voice.cleaned) {
+      this.activeAuditionVoices.delete(voice)
+      return
+    }
+
+    if (!smooth || !ctx || ctx.state === 'closed') {
+      voice.cleanup()
+      return
+    }
+
+    // Keep already-fading voices tracked in activeAuditionVoices until cleanup() runs
+    if (voice.canceling) return
+    voice.canceling = true
+
+    const now = ctx.currentTime
+    const fadeSec = 0.005
+    const stopAt = now + 0.007
+    try {
+      const param = voice.envGain.gain
+      if (typeof param.cancelAndHoldAtTime === 'function') {
+        param.cancelAndHoldAtTime(now)
+      } else {
+        param.cancelScheduledValues(now)
+        param.setValueAtTime(param.value, now)
+      }
+      param.linearRampToValueAtTime(0, now + fadeSec)
+    } catch {
+      voice.cleanup()
+      return
+    }
+
+    // Isolate osc.stop(stopAt) calls so an InvalidStateError never aborts the 5ms ramp
+    try {
+      voice.osc1.stop(stopAt)
+    } catch {
+      // Ignore already-stopped or previously scheduled oscillator stop
+    }
+    try {
+      voice.osc2.stop(stopAt)
+    } catch {
+      // Ignore already-stopped or previously scheduled oscillator stop
+    }
+
+    if (voice.cleanupTimer !== null) {
+      clearTimeout(voice.cleanupTimer)
+    }
+    voice.cleanupTimer = setTimeout(() => {
+      voice.cleanup()
+    }, 30)
+  }
+
+  private stopAllAuditionVoices(smooth = false): void {
+    this.auditionGen++
+    const ctx = this.ctx
+    for (const voice of Array.from(this.activeAuditionVoices)) {
+      this.cancelAuditionVoice(voice, ctx, smooth)
+    }
+  }
+
+  private fireAuditionVoice(ctx: AudioContext, midi: number): void {
+    // Smoothly crossfade-cancel any active previous audition voice
+    for (const voice of Array.from(this.activeAuditionVoices)) {
+      this.cancelAuditionVoice(voice, ctx, true)
+    }
+
+    const freq = midiToHz(midi)
+    if (!Number.isFinite(freq) || freq <= 0) return
+
+    const now = ctx.currentTime
+    const osc1 = ctx.createOscillator()
+    osc1.type = 'sine'
+    osc1.frequency.setValueAtTime(freq, now)
+
+    const osc2 = ctx.createOscillator()
+    osc2.type = 'sine'
+    osc2.frequency.setValueAtTime(freq * 2, now)
+
+    const gain1 = ctx.createGain()
+    gain1.gain.setValueAtTime(0.83, now)
+
+    const gain2 = ctx.createGain()
+    gain2.gain.setValueAtTime(0.166, now)
+
+    const envGain = ctx.createGain()
+    const attackEnd = now + 0.008
+    const decayEnd = attackEnd + 0.14
+    const tailEnd = decayEnd + 0.005
+    const stopAt = tailEnd + 0.002
+
+    envGain.gain.setValueAtTime(0, now)
+    envGain.gain.linearRampToValueAtTime(0.126, attackEnd)
+    envGain.gain.exponentialRampToValueAtTime(0.0001, decayEnd)
+    envGain.gain.linearRampToValueAtTime(0, tailEnd)
+
+    osc1.connect(gain1)
+    osc2.connect(gain2)
+    gain1.connect(envGain)
+    gain2.connect(envGain)
+    envGain.connect(ctx.destination)
+
+    const voice: ActiveAuditionVoice = {
+      osc1,
+      osc2,
+      gain1,
+      gain2,
+      envGain,
+      cleanupTimer: null,
+      canceling: false,
+      cleaned: false,
+      cleanup: () => {
+        if (voice.cleaned) return
+        voice.cleaned = true
+        voice.canceling = true
+        this.activeAuditionVoices.delete(voice)
+        if (voice.cleanupTimer !== null) {
+          clearTimeout(voice.cleanupTimer)
+          voice.cleanupTimer = null
+        }
+        try {
+          osc1.stop()
+        } catch {
+          // Ignore already-stopped oscillator
+        }
+        try {
+          osc2.stop()
+        } catch {
+          // Ignore already-stopped oscillator
+        }
+        try {
+          osc1.disconnect()
+        } catch {
+          // Ignore
+        }
+        try {
+          osc2.disconnect()
+        } catch {
+          // Ignore
+        }
+        try {
+          gain1.disconnect()
+        } catch {
+          // Ignore
+        }
+        try {
+          gain2.disconnect()
+        } catch {
+          // Ignore
+        }
+        try {
+          envGain.disconnect()
+        } catch {
+          // Ignore
+        }
+      },
+    }
+
+    this.activeAuditionVoices.add(voice)
+    osc1.onended = () => {
+      voice.cleanup()
+    }
+    voice.cleanupTimer = setTimeout(
+      () => {
+        voice.cleanup()
+      },
+      Math.ceil((stopAt - now) * 1000) + 50,
+    )
+
+    osc1.start(now)
+    osc2.start(now)
+    osc1.stop(stopAt)
+    osc2.stop(stopAt)
   }
 
   // --- Mic Capture Graph & Recording ---
@@ -1201,6 +1549,22 @@ export class AudioEngine {
 
     const myGen = ++this.transportGen
     this.isStartingRecord = true
+    const wasScrubbing = this.telemetry.isScrubbing
+    const wasScrubbingWhilePlaying = wasScrubbing && this.scrubWasPlaying
+    if (wasScrubbing) {
+      const scrubbedSec = Math.max(
+        0,
+        Number.isFinite(this.telemetry.playheadSec) ? this.telemetry.playheadSec : 0,
+      )
+      store.setPlayheadSec(scrubbedSec)
+    }
+    this.telemetry.isScrubbing = false
+    this.scrubWasPlaying = false
+    if (wasScrubbingWhilePlaying) {
+      store.setPlaying(false)
+      this.updateActiveFlagAndPump()
+    }
+    this.stopAllAuditionVoices(false)
     let acquiredRecordLease = false
 
     try {
@@ -1459,28 +1823,37 @@ export class AudioEngine {
   }
 
   private handleDisabledBackingTrack(track: Track): void {
+    const { project } = useDawStore.getState()
     const uniqueAssetIds = new Set<string>(track.clips.map((c) => c.assetId))
     let swappedAny = false
 
     for (const assetId of uniqueAssetIds) {
       const key = this.trackAssetKey(track.id, assetId)
+      const prevSub = this.lastSubmittedHash.get(key)
+      const prevDone = this.lastCompletedHash.get(key)
       const hadNonDry =
-        (this.lastSubmittedHash.has(key) && this.lastSubmittedHash.get(key) !== 'dry') ||
-        (this.lastCompletedHash.has(key) && this.lastCompletedHash.get(key) !== 'dry') ||
+        (prevSub !== undefined && !isDryPitchHash(prevSub)) ||
+        (prevDone !== undefined && !isDryPitchHash(prevDone)) ||
         this.renderingKeys.has(key) ||
         this.queuedRenderKeys.has(key)
 
       if (!hadNonDry) continue
 
-      const nextRev = (this.trackRevisions.get(track.id) ?? 0) + 1
-      this.trackRevisions.set(track.id, nextRev)
-      this.lastSubmittedHash.set(key, 'dry')
-      this.lastCompletedHash.set(key, 'dry')
+      const nextRev = (this.keyRevisions.get(key) ?? 0) + 1
+      this.keyRevisions.set(key, nextRev)
+      const dryHash = hashPitchSettings(getEffectivePitchParams(project, track, assetId))
+      this.lastSubmittedHash.set(key, dryHash)
+      this.lastCompletedHash.set(key, dryHash)
       this.renderingKeys.delete(key)
       this.queuedRenderKeys.delete(key)
 
       const dry = this.bufferPool.getDryBuffer(assetId)
-      if (dry && useDawStore.getState().isPlaying && !useDawStore.getState().isRecording) {
+      if (
+        dry &&
+        useDawStore.getState().isPlaying &&
+        !useDawStore.getState().isRecording &&
+        !this.telemetry.isScrubbing
+      ) {
         this.hotSwapPlayingSources(track.id, assetId, dry)
       }
       swappedAny = true
@@ -1502,18 +1875,18 @@ export class AudioEngine {
         continue
       }
 
-      const params = getEffectivePitchParams(project, track)
-      const pitchHash = hashPitchSettings(params)
       const uniqueAssetIds = new Set<string>(track.clips.map((c) => c.assetId))
 
       let needsWork = false
       for (const assetId of uniqueAssetIds) {
         if (!this.bufferPool.hasDryBuffer(assetId)) continue
+        const params = getEffectivePitchParams(project, track, assetId)
+        const pitchHash = hashPitchSettings(params)
         const key = this.trackAssetKey(track.id, assetId)
         const hasContour = this.bufferPool.getPitchContour(track.id, assetId) !== null
         const dry = this.bufferPool.getDryBuffer(assetId)
         const hasRendered =
-          pitchHash === 'dry' ||
+          isDryPitchHash(pitchHash) ||
           (dry !== null &&
             this.bufferPool.getRenderedBuffer(assetId, dry.sampleRate, pitchHash) !== null)
         if (!hasContour || !hasRendered || this.lastSubmittedHash.get(key) !== pitchHash) {
@@ -1542,7 +1915,29 @@ export class AudioEngine {
     }
   }
 
-  private dispatchAssetPitchRender(trackId: string, assetId: string, revision: number): void {
+  private resetPitchRenderState(): void {
+    for (const timer of this.trackDebounceTimers.values()) {
+      clearTimeout(timer)
+    }
+    this.trackDebounceTimers.clear()
+
+    for (const pending of this.pendingJobs.values()) {
+      pending.resolve()
+    }
+    this.pendingJobs.clear()
+    this.inFlightKeyJobs.clear()
+    this.queuedRenderKeys.clear()
+    this.renderingKeys.clear()
+    this.lastSubmittedHash.clear()
+    this.lastCompletedHash.clear()
+    this.analyzedWorkerAssets.clear()
+  }
+
+  private dispatchAssetPitchRender(
+    trackId: string,
+    assetId: string,
+    forceFullPcm = false,
+  ): void {
     if (!this.pitchWorker) return
     const { project } = useDawStore.getState()
     const track = project.tracks.find((t) => t.id === trackId)
@@ -1556,26 +1951,48 @@ export class AudioEngine {
     const dry = this.bufferPool.getDryBuffer(assetId)
     if (!dry) return
 
-    const params: EffectivePitchParams = getEffectivePitchParams(project, track)
+    const params: EffectivePitchParams = getEffectivePitchParams(project, track, assetId)
     const pitchHash = hashPitchSettings(params)
+    const isDry = isDryPitchHash(pitchHash)
     const key = this.trackAssetKey(trackId, assetId)
 
     const existingContour = this.bufferPool.getPitchContour(trackId, assetId)
-    const existingRendered =
-      pitchHash === 'dry'
-        ? dry
-        : this.bufferPool.getRenderedBuffer(assetId, dry.sampleRate, pitchHash)
+    const existingRendered = isDry
+      ? dry
+      : this.bufferPool.getRenderedBuffer(assetId, dry.sampleRate, pitchHash)
 
-    // Fast path: already cached with exact same hash & contour
-    if (existingContour && existingRendered && this.lastCompletedHash.get(key) === pitchHash) {
-      this.lastSubmittedHash.set(key, pitchHash)
-      this.queuedRenderKeys.delete(key)
-      if (useDawStore.getState().isPlaying && !useDawStore.getState().isRecording) {
-        this.hotSwapPlayingSources(trackId, assetId, existingRendered)
-      }
-      this.notifyPitchUpdateSubscribers()
+    // Keep identical in-flight render untouched so editing Take 1 never drops Take 2
+    if (this.inFlightKeyJobs.has(key) && this.lastSubmittedHash.get(key) === pitchHash) {
       return
     }
+
+    // Fast path: already cached with exact same hash & contour and nothing stale in flight
+    if (
+      existingContour &&
+      existingRendered &&
+      this.lastCompletedHash.get(key) === pitchHash &&
+      !this.inFlightKeyJobs.has(key)
+    ) {
+      const wasStale =
+        this.lastSubmittedHash.get(key) !== pitchHash || this.renderingKeys.has(key)
+      this.lastSubmittedHash.set(key, pitchHash)
+      this.queuedRenderKeys.delete(key)
+      this.renderingKeys.delete(key)
+      if (wasStale) {
+        if (
+          useDawStore.getState().isPlaying &&
+          !useDawStore.getState().isRecording &&
+          !this.telemetry.isScrubbing
+        ) {
+          this.hotSwapPlayingSources(trackId, assetId, existingRendered)
+        }
+        this.notifyPitchUpdateSubscribers()
+      }
+      return
+    }
+
+    const revision = (this.keyRevisions.get(key) ?? 0) + 1
+    this.keyRevisions.set(key, revision)
 
     // 1-in-flight coalescing per (trackId, assetId): avoid queuing duplicate full-PCM jobs
     if (this.inFlightKeyJobs.has(key)) {
@@ -1587,7 +2004,8 @@ export class AudioEngine {
     }
 
     const analysisKey = `${assetId}:${Math.round(dry.sampleRate)}`
-    const useContourOnly = pitchHash === 'dry' && this.analyzedWorkerAssets.has(analysisKey)
+    const canSkipAudioRender = isDry || (!forceFullPcm && existingRendered !== null)
+    const useContourOnly = canSkipAudioRender && this.analyzedWorkerAssets.has(analysisKey)
     let channels: Float32Array[] = []
     let transferables: Transferable[] = []
 
@@ -1636,12 +2054,9 @@ export class AudioEngine {
       return
     }
 
-    const nextRevision = (this.trackRevisions.get(trackId) ?? 0) + 1
-    this.trackRevisions.set(trackId, nextRevision)
-
     const uniqueAssetIds = new Set<string>(track.clips.map((c) => c.assetId))
     for (const assetId of uniqueAssetIds) {
-      this.dispatchAssetPitchRender(trackId, assetId, nextRevision)
+      this.dispatchAssetPitchRender(trackId, assetId)
     }
   }
 
@@ -1649,40 +2064,48 @@ export class AudioEngine {
     const key = this.trackAssetKey(trackId, assetId)
     if (!this.queuedRenderKeys.has(key)) return
     this.queuedRenderKeys.delete(key)
-    const nextRevision = (this.trackRevisions.get(trackId) ?? 0) + 1
-    this.trackRevisions.set(trackId, nextRevision)
-    this.dispatchAssetPitchRender(trackId, assetId, nextRevision)
+    this.dispatchAssetPitchRender(trackId, assetId)
   }
 
   private handleWorkerMessage(msg: PitchWorkerResponse): void {
     if (!msg || typeof msg !== 'object') return
 
+    // Gate on pendingJobs so stale pre-openProject/loadDemoSession responses can never
+    // overwrite state or re-add evicted assetIds to analyzedWorkerAssets.
+    const pending = this.pendingJobs.get(msg.jobId)
+    if (!pending) return
+
     if (msg.type === 'error') {
-      const pending = this.pendingJobs.get(msg.jobId)
-      if (pending) {
-        this.pendingJobs.delete(msg.jobId)
-        const key = this.trackAssetKey(pending.trackId, pending.assetId)
-        if (this.inFlightKeyJobs.get(key) === msg.jobId) {
-          this.inFlightKeyJobs.delete(key)
-        }
-        // Only clear renderingKeys if this error belongs to the current revision
-        const errRev = msg.revision ?? pending.revision
-        if (this.renderingKeys.get(key) === errRev) {
-          this.renderingKeys.delete(key)
-        }
-        pending.resolve()
-        this.drainQueuedRender(pending.trackId, pending.assetId)
+      this.pendingJobs.delete(msg.jobId)
+      const key = this.trackAssetKey(pending.trackId, pending.assetId)
+      if (this.inFlightKeyJobs.get(key) === msg.jobId) {
+        this.inFlightKeyJobs.delete(key)
       }
+      // Evict assetId from analyzedWorkerAssets so retries resend full PCM channels
+      const prefix = `${pending.assetId}:`
+      for (const cachedKey of Array.from(this.analyzedWorkerAssets)) {
+        if (cachedKey.startsWith(prefix)) {
+          this.analyzedWorkerAssets.delete(cachedKey)
+        }
+      }
+      // Only clear renderingKeys if this error belongs to the current revision
+      const errRev = msg.revision ?? pending.revision
+      if (this.renderingKeys.get(key) === errRev) {
+        this.renderingKeys.delete(key)
+      }
+      // Clear lastSubmittedHash when no newer render is queued so retries work cleanly
+      if (!this.queuedRenderKeys.has(key) && !this.inFlightKeyJobs.has(key)) {
+        this.lastSubmittedHash.delete(key)
+      }
+      pending.resolve()
+      this.drainQueuedRender(pending.trackId, pending.assetId)
       console.error('[Inton] pitchWorker job failed:', msg.message)
       this.notifyPitchUpdateSubscribers()
       return
     }
 
     if (msg.type === 'rendered') {
-      const pending = this.pendingJobs.get(msg.jobId)
-      if (pending) {
-        this.pendingJobs.delete(msg.jobId)
-      }
+      this.pendingJobs.delete(msg.jobId)
 
       const key = this.trackAssetKey(msg.trackId, msg.assetId)
       if (this.inFlightKeyJobs.get(key) === msg.jobId) {
@@ -1696,7 +2119,7 @@ export class AudioEngine {
         if (this.renderingKeys.get(key) === msg.revision) {
           this.renderingKeys.delete(key)
         }
-        pending?.resolve()
+        pending.resolve()
         return
       }
 
@@ -1704,14 +2127,14 @@ export class AudioEngine {
 
       // If a newer coalesced request arrived while this job was in flight, dispatch it immediately
       if (this.queuedRenderKeys.has(key)) {
-        pending?.resolve()
+        pending.resolve()
         this.drainQueuedRender(msg.trackId, msg.assetId)
         return
       }
 
-      const latestRev = this.trackRevisions.get(msg.trackId) ?? 0
+      const latestRev = this.keyRevisions.get(key) ?? 0
       if (msg.revision < latestRev) {
-        pending?.resolve()
+        pending.resolve()
         return
       }
 
@@ -1721,21 +2144,46 @@ export class AudioEngine {
         if (this.renderingKeys.get(key) === msg.revision) {
           this.renderingKeys.delete(key)
         }
-        pending?.resolve()
+        pending.resolve()
         return
       }
 
       let renderedBuffer: AudioBuffer | null = dry
 
-      if (msg.pitchHash !== 'dry' && msg.channels.length > 0) {
-        const ctx = this.ctx ?? this.createAudioContextGraph()
-        const numFrames = msg.channels[0].length
-        const buf = ctx.createBuffer(msg.channels.length, numFrames, msg.sampleRate)
-        for (let ch = 0; ch < msg.channels.length; ch++) {
-          buf.getChannelData(ch).set(msg.channels[ch])
+      if (!isDryPitchHash(msg.pitchHash)) {
+        if (msg.channels.length > 0) {
+          const ctx = this.ctx ?? this.createAudioContextGraph()
+          const numFrames = msg.channels[0].length
+          const buf = ctx.createBuffer(msg.channels.length, numFrames, msg.sampleRate)
+          for (let ch = 0; ch < msg.channels.length; ch++) {
+            buf.getChannelData(ch).set(msg.channels[ch])
+          }
+          this.bufferPool.setRenderedBuffer(msg.assetId, msg.sampleRate, msg.pitchHash, buf)
+          renderedBuffer = buf
+        } else {
+          const cached = this.bufferPool.getRenderedBuffer(
+            msg.assetId,
+            msg.sampleRate,
+            msg.pitchHash,
+          )
+          if (!cached) {
+            // Rendered buffer was LRU-evicted while this contourOnly job was in flight:
+            // re-dispatch a full PCM render instead of recording lastCompletedHash & hot-swapping dry.
+            this.bufferPool.setPitchContour(msg.trackId, msg.assetId, msg.contour)
+            this.lastSubmittedHash.delete(key)
+            if (this.lastCompletedHash.get(key) === msg.pitchHash) {
+              this.lastCompletedHash.delete(key)
+            }
+            if (this.renderingKeys.get(key) === msg.revision) {
+              this.renderingKeys.delete(key)
+            }
+            this.dispatchAssetPitchRender(msg.trackId, msg.assetId, true)
+            pending.resolve()
+            this.notifyPitchUpdateSubscribers()
+            return
+          }
+          renderedBuffer = cached
         }
-        this.bufferPool.setRenderedBuffer(msg.assetId, msg.sampleRate, msg.pitchHash, buf)
-        renderedBuffer = buf
       }
 
       this.bufferPool.setPitchContour(msg.trackId, msg.assetId, msg.contour)
@@ -1744,11 +2192,17 @@ export class AudioEngine {
         this.renderingKeys.delete(key)
       }
 
-      if (renderedBuffer && state.isPlaying && !state.isRecording && !state.isCountingIn) {
+      if (
+        renderedBuffer &&
+        state.isPlaying &&
+        !state.isRecording &&
+        !state.isCountingIn &&
+        !this.telemetry.isScrubbing
+      ) {
         this.hotSwapPlayingSources(msg.trackId, msg.assetId, renderedBuffer)
       }
 
-      pending?.resolve()
+      pending.resolve()
       this.notifyPitchUpdateSubscribers()
     }
   }
@@ -1866,8 +2320,9 @@ export class AudioEngine {
   private sampleTelemetryFrame(): void {
     const state = useDawStore.getState()
     const ctx = this.ctx
+    const playingLive = state.isPlaying && !this.telemetry.isScrubbing
 
-    if (state.isPlaying && ctx) {
+    if (playingLive && ctx) {
       if (state.isRecording) {
         if (ctx.currentTime >= this.recordStartAudioTime) {
           if (state.isCountingIn) {
@@ -1889,14 +2344,14 @@ export class AudioEngine {
     }
 
     for (const [trackId, strip] of this.trackStrips.entries()) {
-      this.telemetry.trackPeaks.set(trackId, state.isPlaying ? strip.getPeakLevel() : 0)
+      this.telemetry.trackPeaks.set(trackId, playingLive ? strip.getPeakLevel() : 0)
       this.telemetry.trackGainReductionDb.set(
         trackId,
-        state.isPlaying ? strip.getGainReductionDb() : 0,
+        playingLive ? strip.getGainReductionDb() : 0,
       )
     }
 
-    if (this.masterGraph && state.isPlaying) {
+    if (this.masterGraph && playingLive) {
       const { left, right } = this.masterGraph.getPeaks()
       this.telemetry.masterPeakL = left
       this.telemetry.masterPeakR = right
@@ -1906,7 +2361,7 @@ export class AudioEngine {
     }
 
     // Update live pitch readout from selected (or first vocal) track's active clip contour
-    if (state.isPlaying && !state.isRecording) {
+    if (playingLive && !state.isRecording) {
       const track =
         state.project.tracks.find((t) => t.id === state.selectedTrackId) ??
         state.project.tracks.find((t) => t.kind === 'vocal') ??
@@ -1925,7 +2380,7 @@ export class AudioEngine {
             const assetTime = activeClip.trimStart + (playhead - activeClip.timelineStart)
             const frameIdx = findNearestFrameIndex(contour.frameCentersSec, assetTime)
             if (frameIdx >= 0 && contour.voiced[frameIdx] === 1) {
-              const params = getEffectivePitchParams(state.project, track)
+              const params = getEffectivePitchParams(state.project, track, activeClip.assetId)
               const activeMidi = isPitchProcessingActive(params)
                 ? contour.correctedMidi[frameIdx]
                 : contour.rawMidi[frameIdx]
@@ -2010,6 +2465,8 @@ export class AudioEngine {
     } else if (useDawStore.getState().isPlaying) {
       this.stop()
     }
+    this.telemetry.isScrubbing = false
+    this.scrubWasPlaying = false
 
     await window.intonApi?.resetActiveProject().catch(() => undefined)
 
@@ -2037,12 +2494,10 @@ export class AudioEngine {
     const vocalAssetId = generateId()
     const padAssetId = generateId()
 
+    this.telemetry.isScrubbing = false
+    this.scrubWasPlaying = false
+    this.resetPitchRenderState()
     this.bufferPool.clearAll()
-    this.lastSubmittedHash.clear()
-    this.lastCompletedHash.clear()
-    this.inFlightKeyJobs.clear()
-    this.queuedRenderKeys.clear()
-    this.analyzedWorkerAssets.clear()
     this.bufferPool.setDryBuffer(vocalAssetId, vocalBuffer)
     this.bufferPool.setDryBuffer(padAssetId, padBuffer)
 
@@ -2223,6 +2678,8 @@ export class AudioEngine {
     } else if (useDawStore.getState().isPlaying) {
       this.stop()
     }
+    this.telemetry.isScrubbing = false
+    this.scrubWasPlaying = false
 
     const openRes = await api.openProject()
     if (openRes.canceled) return
@@ -2281,12 +2738,10 @@ export class AudioEngine {
         loadedBuffers.set(assetId, buf)
       }
 
+      this.telemetry.isScrubbing = false
+      this.scrubWasPlaying = false
+      this.resetPitchRenderState()
       this.bufferPool.clearAll()
-      this.lastSubmittedHash.clear()
-      this.lastCompletedHash.clear()
-      this.inFlightKeyJobs.clear()
-      this.queuedRenderKeys.clear()
-      this.analyzedWorkerAssets.clear()
       for (const [assetId, buf] of loadedBuffers.entries()) {
         this.bufferPool.setDryBuffer(assetId, buf)
       }

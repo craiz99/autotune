@@ -91,6 +91,32 @@ export interface AssetMeta {
   sourceKind: 'recorded' | 'imported' | 'demo'
 }
 
+export interface NoteTargetOverride {
+  /** Asset-relative start time in seconds (midpoint-bounded, inclusive) */
+  startSec: number
+  /** Asset-relative end time in seconds (midpoint-bounded, exclusive) */
+  endSec: number
+  /** Desired integer MIDI target note */
+  targetMidi: number
+}
+
+export interface BaseNoteSegment {
+  startFrame: number
+  endFrame: number
+  /** Asset-relative midpoint-bounded start time in seconds */
+  startSec: number
+  /** Asset-relative midpoint-bounded end time in seconds */
+  endSec: number
+  meanRawMidi: number
+  meanSlowMidi: number
+}
+
+export interface DetectedNoteEvent extends BaseNoteSegment {
+  autoTargetMidi: number
+  overrideMidi: number | null
+  effectiveTargetMidi: number
+}
+
 export interface Track {
   id: string
   name: string
@@ -105,6 +131,8 @@ export interface Track {
   clips: Clip[]
   pitch: PitchSettings
   tone: ToneSettings
+  /** Per-asset non-destructive manual note-target overrides (backward-compatible with schema v1) */
+  noteOverrides?: Record<string, NoteTargetOverride[]>
 }
 
 export interface Project {
@@ -132,6 +160,7 @@ export interface EffectivePitchParams {
   addVibratoDepthCents: number
   addVibratoRateHz: number
   addVibratoOnsetMs: number
+  noteOverrides?: NoteTargetOverride[]
 }
 
 export interface VoicedSegment {
@@ -151,6 +180,10 @@ export interface PitchAnalysisResult {
   frameCentersSec: Float32Array
   /** Continuous MIDI note per frame; NaN when unvoiced */
   rawMidi: Float32Array
+  /** Scale-independent bilateral slow pitch center per frame; NaN when unvoiced */
+  slowMidi?: Float32Array
+  /** Scale-independent acoustic base note segments computed once during analysis */
+  baseNotes?: BaseNoteSegment[]
   /** 1 = voiced, 0 = unvoiced */
   voiced: Uint8Array
   voicingConfidence: Float32Array
@@ -167,6 +200,8 @@ export interface PitchContourOutput {
   targetMidi: Float32Array
   voiced: Uint8Array
   effectiveNoteMask: boolean[]
+  /** Resolved musical note events with auto vs. manual override target MIDI */
+  detectedNotes?: DetectedNoteEvent[]
 }
 
 export type MicPermissionStatus =
@@ -215,6 +250,7 @@ export interface ExportWavOptions {
 
 export type MenuAction =
   | 'new-project'
+  | 'new-vocal-layer'
   | 'open-project'
   | 'save-project'
   | 'save-project-as'

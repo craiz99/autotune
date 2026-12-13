@@ -1,5 +1,5 @@
 import { create } from 'zustand'
-import { clamp, ensureNonEmptyMask } from '../shared/musicTheory'
+import { canonicalizeNoteOverrides, clamp, ensureNonEmptyMask } from '../shared/musicTheory'
 import {
   createDefaultPitchSettings,
   createDefaultToneSettings,
@@ -10,6 +10,7 @@ import type {
   AssetMeta,
   Clip,
   NoteClass,
+  NoteTargetOverride,
   PitchSettings,
   Project,
   ScaleId,
@@ -63,7 +64,7 @@ export interface DawStoreActions {
   setLatencyOffsetMs: (ms: number) => void
 
   // Track-level actions
-  addTrack: (kind?: TrackKind, name?: string) => string | null
+  addTrack: (kind?: TrackKind, name?: string, options?: { autoArm?: boolean }) => string | null
   addImportedTrack: (
     asset: AssetMeta,
     timelineStart?: number,
@@ -80,6 +81,19 @@ export interface DawStoreActions {
   setTrackRecordArmed: (trackId: string, armed: boolean) => void
   updateTrackPitch: (trackId: string, patch: Partial<PitchSettings>) => void
   toggleTrackPitchCustomNote: (trackId: string, noteClass: NoteClass) => void
+  setTrackNoteOverride: (trackId: string, assetId: string, override: NoteTargetOverride) => void
+  clearTrackNoteOverride: (
+    trackId: string,
+    assetId: string,
+    startSec: number,
+    endSec: number,
+  ) => void
+  resetClipNoteOverrides: (
+    trackId: string,
+    assetId: string,
+    clipStartSec: number,
+    clipEndSec: number,
+  ) => void
   updateTrackTone: (trackId: string, patch: Partial<ToneSettings>) => void
 
   // Clip-level actions
@@ -217,13 +231,65 @@ export function getReferencedAssetIds(
   return referenced
 }
 
+const OVERRIDE_OVERLAP_EPS = 1e-6
+
+function quantizeOverrideSec(sec: number): number {
+  return Math.max(0, Math.round(sec * 1000) / 1000)
+}
+
+function overridesOverlap(
+  aStart: number,
+  aEnd: number,
+  bStart: number,
+  bEnd: number,
+): boolean {
+  return aStart < bEnd - OVERRIDE_OVERLAP_EPS && aEnd > bStart + OVERRIDE_OVERLAP_EPS
+}
+
+function withUpdatedNoteOverrides(
+  track: Track,
+  nextMap: Record<string, NoteTargetOverride[]> | undefined,
+): Track {
+  if (!nextMap || Object.keys(nextMap).length === 0) {
+    if (track.noteOverrides === undefined) return track
+    const { noteOverrides: _removed, ...rest } = track
+    return rest
+  }
+  return { ...track, noteOverrides: nextMap }
+}
+
 function pruneUnusedAssets(project: Project): Project {
   const usedIds = new Set<string>()
-  for (const track of project.tracks) {
+  let tracksChanged = false
+
+  const nextTracks = project.tracks.map((track) => {
+    const trackAssetIds = new Set<string>()
     for (const clip of track.clips) {
       usedIds.add(clip.assetId)
+      trackAssetIds.add(clip.assetId)
     }
-  }
+
+    if (!track.noteOverrides) {
+      return track
+    }
+
+    let prunedTrackOverrides = false
+    const nextOverrides: Record<string, NoteTargetOverride[]> = {}
+    for (const [assetId, list] of Object.entries(track.noteOverrides)) {
+      if (trackAssetIds.has(assetId) && list.length > 0) {
+        nextOverrides[assetId] = list
+      } else {
+        prunedTrackOverrides = true
+      }
+    }
+
+    if (!prunedTrackOverrides) {
+      return track
+    }
+
+    tracksChanged = true
+    return withUpdatedNoteOverrides(track, nextOverrides)
+  })
 
   let removedAny = false
   const nextAssets: Record<string, AssetMeta> = {}
@@ -235,7 +301,15 @@ function pruneUnusedAssets(project: Project): Project {
     }
   }
 
-  return removedAny ? { ...project, assets: nextAssets } : project
+  if (!removedAny && !tracksChanged) {
+    return project
+  }
+
+  return {
+    ...project,
+    ...(removedAny ? { assets: nextAssets } : {}),
+    ...(tracksChanged ? { tracks: nextTracks } : {}),
+  }
 }
 
 /**
@@ -490,20 +564,24 @@ export const useDawStore = create<DawStore>()((set, get) => {
     },
 
     // --- Track-level actions ---
-    addTrack(kind = 'vocal', name) {
+    addTrack(kind = 'vocal', name, options) {
       const s = get()
       if (s.isRecording || s.isCountingIn) return null
       let createdId: string | null = null
+      const shouldAutoArm = Boolean(options?.autoArm && kind === 'vocal')
 
       applyProjectUpdate(
         (p) => {
           const prefix = formatTrackPrefix(p.tracks.length)
           const label = name?.trim() || `${prefix} ${kind === 'backing' ? 'BACKING' : 'VOCAL'}`
-          const track = createTrack(kind, label, false)
+          const track = createTrack(kind, label, shouldAutoArm)
           createdId = track.id
+          const existingTracks = shouldAutoArm
+            ? p.tracks.map((t) => (t.recordArmed ? { ...t, recordArmed: false } : t))
+            : p.tracks
           return {
             ...p,
-            tracks: [...p.tracks, track],
+            tracks: [...existingTracks, track],
           }
         },
         () => (createdId ? { selectedTrackId: createdId, selectedClipId: null } : {}),
@@ -736,6 +814,126 @@ export const useDawStore = create<DawStore>()((set, get) => {
       })
     },
 
+    setTrackNoteOverride(trackId, assetId, override) {
+      const s = get()
+      if (s.isRecording || s.isCountingIn) return
+      const [canon] = canonicalizeNoteOverrides([override])
+      if (!canon) return
+
+      applyProjectUpdate((p) => {
+        const target = p.tracks.find((t) => t.id === trackId)
+        if (!target) return null
+
+        const existing = canonicalizeNoteOverrides(target.noteOverrides?.[assetId])
+        const kept = existing.filter(
+          (ov) => !overridesOverlap(ov.startSec, ov.endSec, canon.startSec, canon.endSec),
+        )
+        const nextList = canonicalizeNoteOverrides([...kept, canon])
+
+        const unchanged =
+          existing.length === nextList.length &&
+          existing.every(
+            (ov, idx) =>
+              ov.startSec === nextList[idx].startSec &&
+              ov.endSec === nextList[idx].endSec &&
+              ov.targetMidi === nextList[idx].targetMidi,
+          )
+        if (unchanged) return null
+
+        const nextNoteOverrides: Record<string, NoteTargetOverride[]> = {
+          ...(target.noteOverrides ?? {}),
+          [assetId]: nextList,
+        }
+
+        return {
+          ...p,
+          tracks: p.tracks.map((t) =>
+            t.id === trackId ? withUpdatedNoteOverrides(t, nextNoteOverrides) : t,
+          ),
+        }
+      })
+    },
+
+    clearTrackNoteOverride(trackId, assetId, startSec, endSec) {
+      const s = get()
+      if (s.isRecording || s.isCountingIn) return
+      if (!Number.isFinite(startSec) || !Number.isFinite(endSec)) return
+      const qStart = quantizeOverrideSec(startSec)
+      const qEnd = Math.max(qStart, quantizeOverrideSec(endSec))
+      if (qEnd <= qStart) return
+
+      applyProjectUpdate((p) => {
+        const target = p.tracks.find((t) => t.id === trackId)
+        if (!target) return null
+        const rawExisting = target.noteOverrides?.[assetId]
+        if (!rawExisting || rawExisting.length === 0) return null
+        const existing = canonicalizeNoteOverrides(rawExisting)
+        if (existing.length === 0) return null
+
+        const nextList = existing.filter(
+          (ov) => !overridesOverlap(ov.startSec, ov.endSec, qStart, qEnd),
+        )
+        if (nextList.length === existing.length) return null
+
+        const nextNoteOverrides: Record<string, NoteTargetOverride[]> = {
+          ...(target.noteOverrides ?? {}),
+        }
+        if (nextList.length > 0) {
+          nextNoteOverrides[assetId] = nextList
+        } else {
+          delete nextNoteOverrides[assetId]
+        }
+
+        return {
+          ...p,
+          tracks: p.tracks.map((t) =>
+            t.id === trackId ? withUpdatedNoteOverrides(t, nextNoteOverrides) : t,
+          ),
+        }
+      })
+    },
+
+    resetClipNoteOverrides(trackId, assetId, clipStartSec, clipEndSec) {
+      const s = get()
+      if (s.isRecording || s.isCountingIn) return
+      if (!Number.isFinite(clipStartSec) || !Number.isFinite(clipEndSec)) {
+        return
+      }
+      const qStart = quantizeOverrideSec(clipStartSec)
+      const qEnd = Math.max(qStart, quantizeOverrideSec(clipEndSec))
+      if (qEnd <= qStart) return
+
+      applyProjectUpdate((p) => {
+        const target = p.tracks.find((t) => t.id === trackId)
+        if (!target) return null
+        const rawExisting = target.noteOverrides?.[assetId]
+        if (!rawExisting || rawExisting.length === 0) return null
+        const existing = canonicalizeNoteOverrides(rawExisting)
+        if (existing.length === 0) return null
+
+        const nextList = existing.filter(
+          (ov) => !overridesOverlap(ov.startSec, ov.endSec, qStart, qEnd),
+        )
+        if (nextList.length === existing.length) return null
+
+        const nextNoteOverrides: Record<string, NoteTargetOverride[]> = {
+          ...(target.noteOverrides ?? {}),
+        }
+        if (nextList.length > 0) {
+          nextNoteOverrides[assetId] = nextList
+        } else {
+          delete nextNoteOverrides[assetId]
+        }
+
+        return {
+          ...p,
+          tracks: p.tracks.map((t) =>
+            t.id === trackId ? withUpdatedNoteOverrides(t, nextNoteOverrides) : t,
+          ),
+        }
+      })
+    },
+
     updateTrackTone(trackId, patch) {
       applyProjectUpdate((p) => {
         const target = p.tracks.find((t) => t.id === trackId)
@@ -869,15 +1067,95 @@ export const useDawStore = create<DawStore>()((set, get) => {
           )
           if (!clamped) return null
 
+          const isCrossTrack = trackId !== destTrackId
+          const remainingSrcClips = isCrossTrack
+            ? srcTrack.clips.filter((c) => c.id !== clipId)
+            : srcTrack.clips
+
+          let nextSrcNoteOverrides: Record<string, NoteTargetOverride[]> | undefined =
+            srcTrack.noteOverrides
+          let nextDestNoteOverrides: Record<string, NoteTargetOverride[]> | undefined =
+            destTrack.noteOverrides
+
+          if (isCrossTrack) {
+            const srcOverrides = canonicalizeNoteOverrides(srcTrack.noteOverrides?.[clip.assetId])
+            if (srcOverrides.length > 0) {
+              const clipWinStart = quantizeOverrideSec(clamped.trimStart)
+              const clipWinEnd = Math.max(
+                clipWinStart,
+                quantizeOverrideSec(clamped.trimStart + clamped.duration),
+              )
+              const migrating = srcOverrides.filter((ov) =>
+                overridesOverlap(ov.startSec, ov.endSec, clipWinStart, clipWinEnd),
+              )
+
+              if (migrating.length > 0) {
+                // Merge migrating overrides into destination track's noteOverrides[assetId]
+                const destExisting = canonicalizeNoteOverrides(
+                  destTrack.noteOverrides?.[clip.assetId],
+                )
+                const destKept = destExisting.filter(
+                  (ov) =>
+                    !migrating.some((m) =>
+                      overridesOverlap(ov.startSec, ov.endSec, m.startSec, m.endSec),
+                    ),
+                )
+                const mergedDestList = canonicalizeNoteOverrides([...destKept, ...migrating])
+                nextDestNoteOverrides = {
+                  ...(destTrack.noteOverrides ?? {}),
+                  [clip.assetId]: mergedDestList,
+                }
+
+                // Remove from source track only if no remaining clip on source track overlaps them
+                const remainingSameAsset = remainingSrcClips.filter(
+                  (c) => c.assetId === clip.assetId,
+                )
+                const remainingSrcList = srcOverrides.filter((ov) => {
+                  const wasMigrated = overridesOverlap(
+                    ov.startSec,
+                    ov.endSec,
+                    clipWinStart,
+                    clipWinEnd,
+                  )
+                  if (!wasMigrated) return true
+                  return remainingSameAsset.some((rc) => {
+                    const rcStart = quantizeOverrideSec(rc.trimStart)
+                    const rcEnd = Math.max(
+                      rcStart,
+                      quantizeOverrideSec(rc.trimStart + rc.duration),
+                    )
+                    return overridesOverlap(ov.startSec, ov.endSec, rcStart, rcEnd)
+                  })
+                })
+
+                const copiedSrcMap: Record<string, NoteTargetOverride[]> = {
+                  ...(srcTrack.noteOverrides ?? {}),
+                }
+                if (remainingSrcList.length > 0) {
+                  copiedSrcMap[clip.assetId] = remainingSrcList
+                } else {
+                  delete copiedSrcMap[clip.assetId]
+                }
+                nextSrcNoteOverrides = copiedSrcMap
+              }
+            }
+          }
+
           const nextTracks = p.tracks.map((t) => {
             if (trackId === destTrackId && t.id === trackId) {
               return { ...t, clips: resolveNonOverlappingClips(t.clips, clamped) }
             }
             if (t.id === trackId) {
-              return { ...t, clips: t.clips.filter((c) => c.id !== clipId) }
+              return withUpdatedNoteOverrides(
+                { ...t, clips: remainingSrcClips },
+                nextSrcNoteOverrides,
+              )
             }
             if (t.id === destTrackId) {
-              return { ...t, clips: resolveNonOverlappingClips(t.clips, clamped) }
+              return withUpdatedNoteOverrides(
+                { ...t, clips: resolveNonOverlappingClips(t.clips, clamped) },
+                nextDestNoteOverrides,
+              )
             }
             return t
           })

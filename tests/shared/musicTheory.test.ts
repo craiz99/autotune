@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
   buildScaleMask,
+  canonicalizeNoteOverrides,
   clamp,
   ensureNonEmptyMask,
   findNearestAllowedMidi,
@@ -9,6 +10,7 @@ import {
   getScaleLabel,
   hashPitchSettings,
   hzToMidi,
+  isDryPitchHash,
   isPitchProcessingActive,
   midiToHz,
   midiToNoteName,
@@ -93,11 +95,13 @@ describe('musicTheory', () => {
     expect(findNearestAllowedMidi(61.2, cMajor, 60, 15)).toBe(62)
   })
 
-  it('evaluates isPitchProcessingActive and hashPitchSettings including added vibrato params', () => {
+  it('evaluates isPitchProcessingActive, isDryPitchHash, and dry:<maskBits> hashes', () => {
+    const cMajor = buildScaleMask(0, 'major')
+    const dMinor = buildScaleMask(2, 'naturalMinor')
     const base: EffectivePitchParams = {
       enabled: true,
       bypassed: false,
-      noteMask: buildScaleMask(0, 'major'),
+      noteMask: cMajor,
       strength: 0,
       glideMs: 80,
       vibratoPreserve: 0.7,
@@ -106,22 +110,110 @@ describe('musicTheory', () => {
       addVibratoOnsetMs: 220,
     }
     expect(isPitchProcessingActive(base)).toBe(false)
-    expect(hashPitchSettings(base)).toBe('dry')
+    const dryCMaj = hashPitchSettings(base)
+    expect(dryCMaj).toBe('dry:101011010101')
+    expect(isDryPitchHash(dryCMaj)).toBe(true)
+    expect(isDryPitchHash('dry')).toBe(true)
+
+    // Changing Key/Scale while dry produces a distinct dry:<maskBits> hash so target blocks refresh
+    const dryDMin = hashPitchSettings({ ...base, noteMask: dMinor })
+    expect(isDryPitchHash(dryDMin)).toBe(true)
+    expect(dryDMin).not.toBe(dryCMaj)
 
     // Added vibrato alone activates pitch processing even when strength === 0
     const vibOnly: EffectivePitchParams = { ...base, addVibratoDepthCents: 30 }
     expect(isPitchProcessingActive(vibOnly)).toBe(true)
     const h1 = hashPitchSettings(vibOnly)
-    expect(h1).not.toBe('dry')
+    expect(isDryPitchHash(h1)).toBe(false)
 
     // Changing any of the 3 added vibrato parameters produces a distinct cache hash
     expect(hashPitchSettings({ ...vibOnly, addVibratoDepthCents: 35 })).not.toBe(h1)
     expect(hashPitchSettings({ ...vibOnly, addVibratoRateHz: 6.0 })).not.toBe(h1)
     expect(hashPitchSettings({ ...vibOnly, addVibratoOnsetMs: 180 })).not.toBe(h1)
 
-    // Bypassed or disabled returns 'dry'
-    expect(hashPitchSettings({ ...vibOnly, bypassed: true })).toBe('dry')
-    expect(hashPitchSettings({ ...vibOnly, enabled: false })).toBe('dry')
+    // Manual noteOverrides alone activate pitch processing even when strength === 0 & addVibratoDepthCents === 0
+    const overrideOnly: EffectivePitchParams = {
+      ...base,
+      noteOverrides: [{ startSec: 0.2, endSec: 0.6, targetMidi: 67 }],
+    }
+    expect(isPitchProcessingActive(overrideOnly)).toBe(true)
+    expect(isDryPitchHash(hashPitchSettings(overrideOnly))).toBe(false)
+
+    // Bypassed or disabled returns dry:<maskBits> (plus :<ovPart> if overrides exist) so contour updates on Reset/Undo
+    expect(isPitchProcessingActive({ ...overrideOnly, bypassed: true })).toBe(false)
+    expect(isPitchProcessingActive({ ...overrideOnly, enabled: false })).toBe(false)
+    expect(hashPitchSettings({ ...vibOnly, bypassed: true })).toBe('dry:101011010101')
+    expect(hashPitchSettings({ ...vibOnly, enabled: false })).toBe('dry:101011010101')
+    const bypassedWithOv = hashPitchSettings({ ...overrideOnly, bypassed: true })
+    expect(bypassedWithOv).toBe('dry:101011010101:200-600=67')
+    expect(isDryPitchHash(bypassedWithOv)).toBe(true)
+    expect(bypassedWithOv).not.toBe(hashPitchSettings({ ...base, bypassed: true }))
+  })
+
+  it('canonicalizes noteOverrides deterministically in hashPitchSettings and getEffectivePitchParams', () => {
+    const base: EffectivePitchParams = {
+      enabled: true,
+      bypassed: false,
+      noteMask: buildScaleMask(0, 'major'),
+      strength: 0.55,
+      glideMs: 80,
+      vibratoPreserve: 0.7,
+      addVibratoDepthCents: 0,
+      addVibratoRateHz: 5.5,
+      addVibratoOnsetMs: 220,
+    }
+
+    // Unsorted order + sub-millisecond float jitter + fractional targetMidi canonicalize identically
+    const hOrdered = hashPitchSettings({
+      ...base,
+      noteOverrides: [
+        { startSec: 0.1, endSec: 0.4, targetMidi: 64 },
+        { startSec: 0.5, endSec: 0.9, targetMidi: 67 },
+      ],
+    })
+    const hShuffled = hashPitchSettings({
+      ...base,
+      noteOverrides: [
+        { startSec: 0.5002, endSec: 0.8998, targetMidi: 67.2 },
+        { startSec: 0.0999, endSec: 0.4001, targetMidi: 63.9 },
+      ],
+    })
+    expect(hShuffled).toBe(hOrdered)
+
+    // Changing a targetMidi or interval changes the hash
+    const hDiff = hashPitchSettings({
+      ...base,
+      noteOverrides: [
+        { startSec: 0.1, endSec: 0.4, targetMidi: 65 },
+        { startSec: 0.5, endSec: 0.9, targetMidi: 67 },
+      ],
+    })
+    expect(hDiff).not.toBe(hOrdered)
+
+    // canonicalizeNoteOverrides filters invalid intervals, clamps MIDI [24..108], and resolves overlaps
+    const canonical = canonicalizeNoteOverrides([
+      { startSec: 0.5, endSec: 0.5, targetMidi: 60 }, // zero-length -> dropped
+      { startSec: Number.NaN, endSec: 0.8, targetMidi: 60 }, // invalid -> dropped
+      { startSec: 0.1, endSec: 0.4, targetMidi: 15 }, // clamped to 24
+      { startSec: 0.2, endSec: 0.5, targetMidi: 120 }, // overlaps previous -> replaces & clamped to 108
+    ])
+    expect(canonical).toEqual([{ startSec: 0.2, endSec: 0.5, targetMidi: 108 }])
+
+    // getEffectivePitchParams pulls asset-scoped canonicalized overrides
+    const pitch = createDefaultPitchSettings('vocal')
+    const track = {
+      pitch,
+      noteOverrides: {
+        'asset-a': [{ startSec: 0.5, endSec: 0.9, targetMidi: 67 }],
+        'asset-b': [{ startSec: 0.1, endSec: 0.3, targetMidi: 62 }],
+      },
+    }
+    const effA = getEffectivePitchParams({ projectKey: 0, projectScale: 'major' }, track, 'asset-a')
+    const effB = getEffectivePitchParams({ projectKey: 0, projectScale: 'major' }, track, 'asset-b')
+    const effNone = getEffectivePitchParams({ projectKey: 0, projectScale: 'major' }, track)
+    expect(effA.noteOverrides).toEqual([{ startSec: 0.5, endSec: 0.9, targetMidi: 67 }])
+    expect(effB.noteOverrides).toEqual([{ startSec: 0.1, endSec: 0.3, targetMidi: 62 }])
+    expect(effNone.noteOverrides).toEqual([])
   })
 
   it('clamps out-of-range pitch params cleanly in getEffectivePitchParams', () => {

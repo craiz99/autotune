@@ -207,8 +207,8 @@ export const ClipView: React.FC<ClipViewProps> = ({
     e: React.PointerEvent<HTMLDivElement>,
     mode: 'move' | 'trim-left' | 'trim-right',
   ) => {
-    if (e.button !== 0 || isRecording) return
     e.stopPropagation()
+    if (e.button !== 0 || isRecording) return
     selectClip(track.id, clip.id)
     e.currentTarget.setPointerCapture(e.pointerId)
 

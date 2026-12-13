@@ -1,12 +1,22 @@
 import {
+  canonicalizeNoteOverrides,
   clamp,
   ensureNonEmptyMask,
   findNearestAllowedMidi,
   isPitchProcessingActive,
 } from '../shared/musicTheory'
-import type { EffectivePitchParams, PitchAnalysisResult, PitchContourOutput } from '../shared/types'
+import type {
+  BaseNoteSegment,
+  DetectedNoteEvent,
+  EffectivePitchParams,
+  NoteTargetOverride,
+  PitchAnalysisResult,
+  PitchContourOutput,
+} from '../shared/types'
+import { computeBilateralSlowMidi, segmentBaseNotes } from './noteSegmentation'
 
 export interface PitchContourDetails extends PitchContourOutput {
+  detectedNotes: DetectedNoteEvent[]
   slowMidi: Float32Array
   vibMidi: Float32Array
   corrDelta: Float32Array
@@ -22,8 +32,66 @@ function smoothstep(edge0: number, edge1: number, x: number): number {
   return t * t * (3 - 2 * t)
 }
 
+function findMatchingOverride(
+  note: BaseNoteSegment,
+  overrides: readonly NoteTargetOverride[],
+): NoteTargetOverride | null {
+  if (overrides.length === 0) return null
+  const midSec = 0.5 * (note.startSec + note.endSec)
+  for (const ov of overrides) {
+    if (midSec >= ov.startSec && midSec < ov.endSec) {
+      return ov
+    }
+  }
+  const noteDur = note.endSec - note.startSec
+  if (noteDur <= 0) return null
+  let bestOv: NoteTargetOverride | null = null
+  let bestOverlap = 0
+  for (const ov of overrides) {
+    const overlap = Math.min(note.endSec, ov.endSec) - Math.max(note.startSec, ov.startSec)
+    if (overlap > bestOverlap) {
+      bestOverlap = overlap
+      bestOv = ov
+    }
+  }
+  return bestOv && bestOverlap >= 0.5 * noteDur ? bestOv : null
+}
+
+function resolveDetectedNotes(
+  baseNotes: readonly BaseNoteSegment[],
+  noteMask: readonly boolean[],
+  overrides: readonly NoteTargetOverride[],
+): DetectedNoteEvent[] {
+  const detected: DetectedNoteEvent[] = []
+  let prevAutoNoteTarget: number | null = null
+  let prevEndFrame = -2
+
+  for (const note of baseNotes) {
+    if (note.startFrame > prevEndFrame + 1) {
+      prevAutoNoteTarget = null
+    }
+    const autoTargetMidi = findNearestAllowedMidi(note.meanSlowMidi, noteMask, prevAutoNoteTarget, 15)
+    prevAutoNoteTarget = autoTargetMidi
+    prevEndFrame = note.endFrame
+
+    const matched = findMatchingOverride(note, overrides)
+    const overrideMidi = matched ? matched.targetMidi : null
+    const effectiveTargetMidi = overrideMidi ?? autoTargetMidi
+
+    detected.push({
+      ...note,
+      autoTargetMidi,
+      overrideMidi,
+      effectiveTargetMidi,
+    })
+  }
+
+  return detected
+}
+
 /**
  * Compute full pitch contour including bilateral slow/vibrato separation,
+ * scale-independent detected notes, decomposed manual note-target overrides,
  * causal glide correction, and steady-note added vibrato with natural-vibrato ducking.
  */
 export function computePitchContourDetailed(
@@ -34,12 +102,19 @@ export function computePitchContourDetailed(
   const noteMask = ensureNonEmptyMask(params.noteMask)
   const rawMidi = analysis.rawMidi
   const voiced = analysis.voiced
+  const overrides = canonicalizeNoteOverrides(params.noteOverrides)
+
+  const cachedSlowMidi =
+    analysis.slowMidi && analysis.slowMidi.length === numFrames
+      ? analysis.slowMidi
+      : computeBilateralSlowMidi(analysis)
+  const baseNotes = analysis.baseNotes ?? segmentBaseNotes(analysis, cachedSlowMidi)
+  const detectedNotes = resolveDetectedNotes(baseNotes, noteMask, overrides)
 
   const correctedMidi = new Float32Array(rawMidi)
   const targetMidi = new Float32Array(numFrames)
   targetMidi.fill(Number.NaN)
-  const slowMidi = new Float32Array(numFrames)
-  slowMidi.fill(Number.NaN)
+  const slowMidi = new Float32Array(cachedSlowMidi)
   const vibMidi = new Float32Array(numFrames)
   const corrDelta = new Float32Array(numFrames)
   const vibDelta = new Float32Array(numFrames)
@@ -47,18 +122,31 @@ export function computePitchContourDetailed(
   const vibEnv = new Float32Array(numFrames)
   const vibDuck = new Float32Array(numFrames)
 
-  if (!isPitchProcessingActive(params) || numFrames === 0) {
+  const invalidTiming =
+    !Number.isFinite(analysis.sampleRate) ||
+    analysis.sampleRate <= 0 ||
+    !Number.isFinite(analysis.hopSamples) ||
+    analysis.hopSamples <= 0
+
+  if (!isPitchProcessingActive(params) || numFrames === 0 || invalidTiming) {
     // Still compute reference nearest target for voiced frames (useful for UI display),
     // while keeping correctedMidi strictly bit-identical to rawMidi and all deltas === 0.
-    for (const seg of analysis.voicedSegments) {
-      let prevTarget: number | null = null
-      for (let i = seg.startFrame; i <= seg.endFrame; i++) {
-        const m = rawMidi[i]
-        if (!Number.isFinite(m)) continue
-        const t = findNearestAllowedMidi(m, noteMask, prevTarget, 15)
-        targetMidi[i] = t
-        prevTarget = t
-        slowMidi[i] = m
+    if (numFrames > 0) {
+      for (const seg of analysis.voicedSegments) {
+        if (!Number.isFinite(seg.startFrame) || !Number.isFinite(seg.endFrame)) continue
+        const s = Math.max(0, Math.floor(seg.startFrame))
+        const e = Math.min(numFrames - 1, Math.floor(seg.endFrame))
+        if (s > e || s >= numFrames || e < 0) continue
+        let prevTarget: number | null = null
+        for (let i = s; i <= e; i++) {
+          const m = rawMidi[i]
+          if (!Number.isFinite(m)) continue
+          const sVal = Number.isFinite(cachedSlowMidi[i]) ? cachedSlowMidi[i] : m
+          const t = findNearestAllowedMidi(sVal, noteMask, prevTarget, 15)
+          targetMidi[i] = t
+          prevTarget = t
+          slowMidi[i] = sVal
+        }
       }
     }
     return {
@@ -68,6 +156,7 @@ export function computePitchContourDetailed(
       targetMidi,
       voiced,
       effectiveNoteMask: noteMask,
+      detectedNotes,
       slowMidi,
       vibMidi,
       corrDelta,
@@ -81,12 +170,6 @@ export function computePitchContourDetailed(
   const hopSec = analysis.hopSamples / analysis.sampleRate
   const hopMs = hopSec * 1000
 
-  // Bilateral filter parameters: sigma_t = 65 ms, sigma_p = 0.75 st
-  const sigmaF = 0.065 / hopSec
-  const bilateralRadius = Math.max(1, Math.ceil(3 * sigmaF))
-  const invTwoSigmaF2 = 1 / (2 * sigmaF * sigmaF)
-  const invTwoSigmaP2 = 1 / (2 * 0.75 * 0.75)
-
   const strength = clamp(params.strength, 0, 1)
   const glideMs = clamp(params.glideMs, 10, 300)
   const vibratoPreserve = clamp(params.vibratoPreserve, 0, 1)
@@ -95,6 +178,51 @@ export function computePitchContourDetailed(
   const addVibOnsetSec = clamp(params.addVibratoOnsetMs, 0, 500) / 1000
 
   const alphaGlide = 1 - Math.exp(-hopMs / glideMs)
+  const edgeGlideMs = Math.min(glideMs, 30)
+  const alphaEdgeGlide = 1 - Math.exp(-hopMs / edgeGlideMs)
+  const edgeMinFrames = Math.max(1, Math.round(40 / hopMs))
+  const edgeMaxFrames = Math.max(edgeMinFrames, Math.round(150 / hopMs))
+
+  // Build per-frame baseNote meanSlowMidi + override lookup
+  const frameNoteMeanSlow = new Float64Array(numFrames)
+  frameNoteMeanSlow.fill(Number.NaN)
+  for (const bn of baseNotes) {
+    const start = Math.max(0, bn.startFrame)
+    const end = Math.min(numFrames - 1, bn.endFrame)
+    for (let i = start; i <= end; i++) {
+      frameNoteMeanSlow[i] = bn.meanSlowMidi
+    }
+  }
+
+  const frameOverrideTarget = new Float64Array(numFrames)
+  frameOverrideTarget.fill(Number.NaN)
+  if (overrides.length > 0) {
+    for (const ov of overrides) {
+      let sumSlow = 0
+      let countSlow = 0
+      const coveredFrames: number[] = []
+      for (let i = 0; i < numFrames; i++) {
+        const t = analysis.frameCentersSec[i]
+        if (t >= ov.startSec && t < ov.endSec) {
+          frameOverrideTarget[i] = ov.targetMidi
+          coveredFrames.push(i)
+          const sVal = cachedSlowMidi[i]
+          if (Number.isFinite(sVal)) {
+            sumSlow += sVal
+            countSlow++
+          }
+        }
+      }
+      if (countSlow > 0) {
+        const fallbackMean = sumSlow / countSlow
+        for (const i of coveredFrames) {
+          if (!Number.isFinite(frameNoteMeanSlow[i])) {
+            frameNoteMeanSlow[i] = fallbackMean
+          }
+        }
+      }
+    }
+  }
 
   // Added vibrato constants
   const k40 = Math.max(1, Math.round(0.04 / hopSec))
@@ -110,59 +238,127 @@ export function computePitchContourDetailed(
   const remainingNatVibGain = 1 - strength * (1 - vibratoPreserve)
 
   for (const seg of analysis.voicedSegments) {
-    const s = seg.startFrame
-    const e = seg.endFrame
+    if (!Number.isFinite(seg.startFrame) || !Number.isFinite(seg.endFrame)) continue
+    const s = Math.max(0, Math.floor(seg.startFrame))
+    const e = Math.min(numFrames - 1, Math.floor(seg.endFrame))
+    if (s > e || s >= numFrames || e < 0) continue
     const len = e - s + 1
-    if (len <= 0) continue
 
+    const valid = new Uint8Array(len)
     const mSeg = new Float64Array(len)
     const mSlow = new Float64Array(len)
     const mVib = new Float64Array(len)
     const targets = new Float64Array(len)
+    const isOverridden = new Uint8Array(len)
+    const desiredShift = new Float64Array(len)
     const smoothedShift = new Float64Array(len)
     const segCorrDelta = new Float64Array(len)
 
+    // 1. Reuse scale-independent bilateral slow pitch center & extract vibrato residual
+    let hasAnyValid = false
     for (let k = 0; k < len; k++) {
-      mSeg[k] = rawMidi[s + k]
-    }
-
-    // 1. Edge-preserving bilateral filter within contiguous voiced segment
-    for (let k = 0; k < len; k++) {
-      const mk = mSeg[k]
-      const jMin = Math.max(0, k - bilateralRadius)
-      const jMax = Math.min(len - 1, k + bilateralRadius)
-      let sumW = 0
-      let sumWM = 0
-      for (let j = jMin; j <= jMax; j++) {
-        const dt = j - k
-        const dp = mSeg[j] - mk
-        const w = Math.exp(-dt * dt * invTwoSigmaF2 - dp * dp * invTwoSigmaP2)
-        sumW += w
-        sumWM += w * mSeg[j]
+      const idx = s + k
+      const mk = rawMidi[idx]
+      if (!Number.isFinite(mk)) {
+        mSeg[k] = Number.NaN
+        mSlow[k] = Number.NaN
+        mVib[k] = 0
+        continue
       }
-      const slow = sumW > 0 ? sumWM / sumW : mk
+      valid[k] = 1
+      hasAnyValid = true
+      const slow = Number.isFinite(cachedSlowMidi[idx]) ? cachedSlowMidi[idx] : mk
+      mSeg[k] = mk
       mSlow[k] = slow
       mVib[k] = mk - slow
-      slowMidi[s + k] = slow
-      vibMidi[s + k] = mVib[k]
+      slowMidi[idx] = slow
+      vibMidi[idx] = mVib[k]
+    }
+    if (!hasAnyValid) continue
+
+    // 2a. Compute per-frame targets & desired center shift (isolating prevAutoTarget from overrides)
+    let prevAutoTarget: number | null = null
+    let lastValidTarget = Number.NaN
+    let lastValidDesiredShift = 0
+    for (let k = 0; k < len; k++) {
+      if (valid[k] === 0) {
+        isOverridden[k] = k > 0 ? isOverridden[k - 1] : 0
+        targets[k] = lastValidTarget
+        desiredShift[k] = lastValidDesiredShift
+        continue
+      }
+      const idx = s + k
+      const ovTarget = frameOverrideTarget[idx]
+      if (Number.isFinite(ovTarget)) {
+        isOverridden[k] = 1
+        prevAutoTarget = null
+        targets[k] = ovTarget
+        targetMidi[idx] = ovTarget
+        const noteMeanSlow = Number.isFinite(frameNoteMeanSlow[idx])
+          ? frameNoteMeanSlow[idx]
+          : mSlow[k]
+        // 100% coarse transposition + strength-scaled fine tightening around note mean
+        desiredShift[k] = (ovTarget - noteMeanSlow) + strength * (noteMeanSlow - mSlow[k])
+      } else {
+        isOverridden[k] = 0
+        const t = findNearestAllowedMidi(mSlow[k], noteMask, prevAutoTarget, 15)
+        targets[k] = t
+        targetMidi[idx] = t
+        prevAutoTarget = t
+        desiredShift[k] = strength * (t - mSlow[k])
+      }
+      lastValidTarget = targets[k]
+      lastValidDesiredShift = desiredShift[k]
     }
 
-    // 2. Nearest allowed MIDI target + causal 1-pole glide filter (zero onset swoop)
-    let prevTarget: number | null = null
+    // 2b. Causal 1-pole glide filter with edge-capped tau (<= 30ms) across override boundaries
+    let edgeMinRemaining = 0
+    let edgeMaxRemaining = 0
+    let hasInitializedGlide = false
+    let prevSmoothedShift = 0
+    let prevValidOverridden = 0
+    let prevValidTarget = Number.NaN
     for (let k = 0; k < len; k++) {
-      const t = findNearestAllowedMidi(mSlow[k], noteMask, prevTarget, 15)
-      targets[k] = t
-      targetMidi[s + k] = t
-      prevTarget = t
-
-      const rawShift = t - mSlow[k]
-      if (k === 0) {
-        smoothedShift[0] = rawShift
+      if (valid[k] === 0) {
+        smoothedShift[k] = prevSmoothedShift
+        segCorrDelta[k] = 0
+        corrDelta[s + k] = 0
+        continue
+      }
+      if (!hasInitializedGlide) {
+        smoothedShift[k] = desiredShift[k]
+        hasInitializedGlide = true
       } else {
-        smoothedShift[k] = smoothedShift[k - 1] + alphaGlide * (rawShift - smoothedShift[k - 1])
+        const edgeTransition =
+          isOverridden[k] !== prevValidOverridden ||
+          (isOverridden[k] === 1 && targets[k] !== prevValidTarget)
+        if (edgeTransition) {
+          edgeMinRemaining = edgeMinFrames
+          edgeMaxRemaining = edgeMaxFrames
+        }
+
+        let alpha = alphaGlide
+        if (edgeMinRemaining > 0) {
+          alpha = alphaEdgeGlide
+          edgeMinRemaining--
+          if (edgeMaxRemaining > 0) edgeMaxRemaining--
+        } else if (edgeMaxRemaining > 0) {
+          if (Math.abs(desiredShift[k] - prevSmoothedShift) > 0.02) {
+            alpha = alphaEdgeGlide
+            edgeMaxRemaining--
+          } else {
+            edgeMaxRemaining = 0
+          }
+        }
+
+        smoothedShift[k] = prevSmoothedShift + alpha * (desiredShift[k] - prevSmoothedShift)
       }
 
-      segCorrDelta[k] = strength * (smoothedShift[k] - (1 - vibratoPreserve) * mVib[k])
+      prevSmoothedShift = smoothedShift[k]
+      prevValidOverridden = isOverridden[k]
+      prevValidTarget = targets[k]
+
+      segCorrDelta[k] = smoothedShift[k] - strength * (1 - vibratoPreserve) * mVib[k]
       corrDelta[s + k] = segCorrDelta[k]
     }
 
@@ -178,12 +374,17 @@ export function computePitchContourDetailed(
       }
       const detectVib = new Float64Array(len)
       for (let k = 0; k < len; k++) {
+        if (valid[k] === 0) {
+          detectVib[k] = 0
+          continue
+        }
         const mk = mSeg[k]
         const jMin = Math.max(0, k - refHalfW)
         const jMax = Math.min(len - 1, k + refHalfW)
         let sumW = 0
         let sumWM = 0
         for (let j = jMin; j <= jMax; j++) {
+          if (valid[j] === 0) continue
           if (Math.abs(mSeg[j] - mk) > 1.2) continue
           const w = refHann[j - k + refHalfW]
           sumW += w
@@ -195,12 +396,20 @@ export function computePitchContourDetailed(
 
       // 280 ms Hann-weighted symmetric RMS of natural vibrato + 60 ms smoothed ducking
       const duckArr = new Float64Array(len)
+      let hasDuckInit = false
+      let prevDuck = 1
       for (let k = 0; k < len; k++) {
+        if (valid[k] === 0) {
+          duckArr[k] = prevDuck
+          vibDuck[s + k] = prevDuck
+          continue
+        }
         const jMin = Math.max(0, k - natVibHalfW)
         const jMax = Math.min(len - 1, k + natVibHalfW)
         let sumW = 0
         let sumWV2 = 0
         for (let j = jMin; j <= jMax; j++) {
+          if (valid[j] === 0) continue
           const w = hannWeights[j - k + natVibHalfW]
           const v = detectVib[j]
           sumW += w
@@ -209,27 +418,45 @@ export function computePitchContourDetailed(
         const natVibRms = sumW > 0 ? Math.sqrt(sumWV2 / sumW) : 0
         const effectiveNatVib = remainingNatVibGain * natVibRms
         const duckTarget = 1 - smoothstep(0.15, 0.38, effectiveNatVib)
-        if (k === 0) {
-          duckArr[0] = duckTarget
+        if (!hasDuckInit) {
+          duckArr[k] = duckTarget
+          hasDuckInit = true
         } else {
-          duckArr[k] = duckArr[k - 1] + alphaDuck * (duckTarget - duckArr[k - 1])
+          duckArr[k] = prevDuck + alphaDuck * (duckTarget - prevDuck)
         }
+        prevDuck = duckArr[k]
         vibDuck[s + k] = duckArr[k]
       }
 
       // 3b. Steady-note tracking with 40ms-span slope + Schmitt hysteresis
+      let firstValidIdx = 0
+      while (firstValidIdx < len && valid[firstValidIdx] === 0) firstValidIdx++
       let isSteady = true
-      let anchorMidi = mSlow[0]
+      let anchorMidi = mSlow[firstValidIdx]
       let holdSec = 0
       let highSlopeFrames = 0
       let env = 0
       let phi = 0
+      let lastValidSlow = anchorMidi
+      let prevValidK = -1
 
       for (let k = 0; k < len; k++) {
+        if (valid[k] === 0) {
+          vibEnv[s + k] = env
+          segVibDelta[k] = 0
+          vibDelta[s + k] = 0
+          continue
+        }
         const prevIdx = Math.max(0, k - k40)
         const dtSpan = (k - prevIdx) * hopSec
-        const slope = dtSpan > 0 ? Math.abs(mSlow[k] - mSlow[prevIdx]) / dtSpan : 0
-        const targetChanged = strength > 0 && k > 0 && targets[k] !== targets[k - 1]
+        const refSlow = valid[prevIdx] === 1 ? mSlow[prevIdx] : lastValidSlow
+        const slope = dtSpan > 0 ? Math.abs(mSlow[k] - refSlow) / dtSpan : 0
+        const targetChanged =
+          (strength > 0 ||
+            isOverridden[k] === 1 ||
+            (prevValidK >= 0 && isOverridden[prevValidK] === 1)) &&
+          prevValidK >= 0 &&
+          targets[k] !== targets[prevValidK]
         const anchorDrifted = Math.abs(mSlow[k] - anchorMidi) > 0.65
 
         if (slope > 8.0) {
@@ -242,7 +469,7 @@ export function computePitchContourDetailed(
           if (highSlopeFrames >= breakConfirmFrames || anchorDrifted || targetChanged) {
             isSteady = false
             holdSec = 0
-          } else if (k > 0) {
+          } else if (prevValidK >= 0) {
             holdSec += hopSec
           }
         } else {
@@ -271,25 +498,33 @@ export function computePitchContourDetailed(
           phi = 0
         }
 
-        const tSec = analysis.frameCentersSec[s + k]
+        const rawTSec = analysis.frameCentersSec[s + k]
+        const tSec = Number.isFinite(rawTSec) ? rawTSec : (s + k) * hopSec
         const instRate = addVibRateHz * (1 + 0.03 * Math.sin(2 * Math.PI * 0.7 * tSec))
         const delta = (addVibDepthCents / 100) * env * duckArr[k] * Math.sin(phi)
         segVibDelta[k] = delta
         vibDelta[s + k] = delta
 
         phi += 2 * Math.PI * instRate * hopSec
+        lastValidSlow = mSlow[k]
+        prevValidK = k
       }
     }
 
-    // 4. Combine correction + added vibrato with piecewise-linear ±4.5 st passthrough
-    //    and smooth C1 tanh shoulder asymptotically bounded to ±6.0 st
+    // 4. Combine correction + added vibrato with piecewise-linear ±6.0 st passthrough
+    //    and smooth C1 tanh shoulder asymptotically bounded to ±7.5 st
     for (let k = 0; k < len; k++) {
+      if (valid[k] === 0) {
+        totalDelta[s + k] = 0
+        correctedMidi[s + k] = rawMidi[s + k]
+        continue
+      }
       const rawTotal = segCorrDelta[k] + segVibDelta[k]
       const absTotal = Math.abs(rawTotal)
       const combined =
-        absTotal <= 4.5
+        absTotal <= 6.0
           ? rawTotal
-          : Math.sign(rawTotal) * (4.5 + 1.5 * Math.tanh((absTotal - 4.5) / 1.5))
+          : Math.sign(rawTotal) * (6.0 + 1.5 * Math.tanh((absTotal - 6.0) / 1.5))
       totalDelta[s + k] = combined
       correctedMidi[s + k] = mSeg[k] + combined
     }
@@ -302,6 +537,7 @@ export function computePitchContourDetailed(
     targetMidi,
     voiced,
     effectiveNoteMask: noteMask,
+    detectedNotes,
     slowMidi,
     vibMidi,
     corrDelta,
@@ -327,5 +563,6 @@ export function computePitchContour(
     targetMidi: detailed.targetMidi,
     voiced: detailed.voiced,
     effectiveNoteMask: detailed.effectiveNoteMask,
+    detectedNotes: detailed.detectedNotes,
   }
 }
