@@ -305,6 +305,42 @@ test('End-to-end Electron fake-mic recording, subtle pitch correction, added vib
     await expect(page.getByTestId('btn-reset-notes')).toBeVisible({ timeout: 5000 })
     await page.waitForTimeout(1000)
 
+    // 7b. Test Finder warm `open-file` two-phase external open handshake (dirty Cancel + Discard restore)
+    console.log('[e2e] step 7b: Finder open-file external open handshake')
+    await deleteAllClips()
+    await expect(page.getByTestId('timeline-clip')).toHaveCount(0)
+
+    // Emit `open-file` while dirty and Cancel confirmation -> clip must NOT load
+    await electronApp.evaluate(({ app, dialog }, targetPath) => {
+      dialog.showMessageBox = (async () => ({
+        response: 1,
+        checkboxChecked: false,
+      })) as typeof dialog.showMessageBox
+      ;(app as unknown as { emit: (event: string, ...args: unknown[]) => boolean }).emit(
+        'open-file',
+        { preventDefault() {} },
+        targetPath,
+      )
+    }, projectSavePath)
+    await page.waitForTimeout(400)
+    await expect(page.getByTestId('timeline-clip')).toHaveCount(0)
+
+    // Emit `open-file` again and accept Discard Changes -> clip + D4 note override restore cleanly!
+    await electronApp.evaluate(({ app, dialog }, targetPath) => {
+      dialog.showMessageBox = (async () => ({
+        response: 0,
+        checkboxChecked: false,
+      })) as typeof dialog.showMessageBox
+      ;(app as unknown as { emit: (event: string, ...args: unknown[]) => boolean }).emit(
+        'open-file',
+        { preventDefault() {} },
+        targetPath,
+      )
+    }, projectSavePath)
+    await expect(page.getByTestId('timeline-clip')).toHaveCount(1, { timeout: 10_000 })
+    await expect(page.getByTestId('btn-reset-notes')).toBeVisible({ timeout: 5000 })
+    await page.waitForTimeout(1000)
+
     // 8. Export Stereo WAV and verify manual D4 (62.00) note target override acoustically with YIN!
     console.log('[e2e] step 8: export WAV')
     await electronApp.evaluate(({ dialog }, targetPath) => {

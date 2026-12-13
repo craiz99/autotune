@@ -10,6 +10,7 @@ files:
 asar: true
 afterPack: scripts/adhoc-sign.mjs
 mac:
+  icon: build/icon.icns
   category: public.app-category.music
   # Local ad-hoc signing is executed inside-out in afterPack (`scripts/adhoc-sign.mjs`)
   # because electron-builder skips afterSign when identity is null and enabling
@@ -32,7 +33,21 @@ mac:
       - CFBundleTypeName: Inton Project
         CFBundleTypeExtensions:
           - inton
+        CFBundleTypeIconFile: icon.icns
         CFBundleTypeRole: Editor
+        LSHandlerRank: Owner
+        LSItemContentTypes:
+          - com.inton.project
+    UTExportedTypeDeclarations:
+      - UTTypeIdentifier: com.inton.project
+        UTTypeDescription: Inton Vocal Project
+        UTTypeIconFile: icon.icns
+        UTTypeConformsTo:
+          - public.data
+          - public.zip-archive
+        UTTypeTagSpecification:
+          public.filename-extension:
+            - inton
 dmg:
   title: Inton
   contents:

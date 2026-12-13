@@ -2,13 +2,14 @@ import path from 'node:path'
 import { app, BrowserWindow, dialog, Menu, powerMonitor, session } from 'electron'
 import type { MenuItemConstructorOptions } from 'electron'
 import type { MenuAction } from '../shared/types'
-import { registerIpcHandlers } from './ipcHandlers'
+import { IPC_CHANNELS, registerIpcHandlers } from './ipcHandlers'
 import { configureSessionMediaPermissions, isTrustedAppOrigin } from './micPermissions'
 import { ProjectIOService } from './projectIO'
 import { registerIntonProtocolHandler, registerIntonScheme } from './protocol'
 
 // Must execute BEFORE app.whenReady()
 registerIntonScheme()
+const gotSingleInstanceLock = app.requestSingleInstanceLock()
 
 const PROD_CSP_HEADER = [
   "default-src 'self' inton:",
@@ -65,7 +66,45 @@ const projectIO = new ProjectIOService()
 let mainWindow: BrowserWindow | null = null
 let isDirty = false
 let allowClose = false
-let isQuittingAfterCleanup = false
+let isQuitting = false
+let isConfirmingClose = false
+let didCleanupBeforeQuit = false
+let rendererReadyForExternalOpen = false
+
+function extractIntonPathFromArgv(
+  argv: readonly string[],
+  workingDirectory?: string,
+): string | null {
+  for (const arg of argv) {
+    if (typeof arg !== 'string' || arg.length === 0 || arg.startsWith('-')) continue
+    if (!/\.inton$/i.test(arg)) continue
+    if (path.isAbsolute(arg)) return arg
+    return workingDirectory ? path.resolve(workingDirectory, arg) : path.resolve(arg)
+  }
+  return null
+}
+
+function handleIncomingExternalFile(rawFilePath: string): void {
+  if (typeof rawFilePath !== 'string' || !/\.inton$/i.test(rawFilePath)) {
+    return
+  }
+  const req = projectIO.queueExternalOpen(rawFilePath)
+  if (!app.isReady()) {
+    return
+  }
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    mainWindow = createMainWindow()
+    return
+  }
+  if (mainWindow.isMinimized()) {
+    mainWindow.restore()
+  }
+  mainWindow.show()
+  mainWindow.focus()
+  if (rendererReadyForExternalOpen) {
+    mainWindow.webContents.send(IPC_CHANNELS.externalOpenRequest, req)
+  }
+}
 
 function sendMenuAction(action: MenuAction): void {
   if (mainWindow && !mainWindow.isDestroyed()) {
@@ -202,6 +241,8 @@ function buildApplicationMenu(): Menu {
 
 function createMainWindow(): BrowserWindow {
   allowClose = false
+  isConfirmingClose = false
+  rendererReadyForExternalOpen = false
 
   const win = new BrowserWindow({
     width: 1360,
@@ -243,11 +284,13 @@ function createMainWindow(): BrowserWindow {
 
   // Clean up any in-flight file transfers if the renderer reloads or crashes
   win.webContents.on('render-process-gone', () => {
+    rendererReadyForExternalOpen = false
     void projectIO.cleanupAllTransfers()
   })
 
   win.webContents.on('did-start-navigation', (_event, _url, isInPlace, isMainFrame) => {
     if (isMainFrame && !isInPlace) {
+      rendererReadyForExternalOpen = false
       void projectIO.cleanupAllTransfers()
     }
   })
@@ -258,6 +301,10 @@ function createMainWindow(): BrowserWindow {
       return
     }
     event.preventDefault()
+    if (isConfirmingClose) {
+      return
+    }
+    isConfirmingClose = true
     void dialog
       .showMessageBox(win, {
         type: 'warning',
@@ -269,17 +316,32 @@ function createMainWindow(): BrowserWindow {
         detail: 'If you close now, your unsaved changes will be lost.',
       })
       .then(({ response }) => {
-        if (response === 0 && !win.isDestroyed()) {
+        if (response === 0) {
           allowClose = true
           isDirty = false
-          win.close()
+          if (isQuitting) {
+            app.quit()
+          } else if (!win.isDestroyed()) {
+            win.close()
+          }
+        } else {
+          isQuitting = false
         }
+      })
+      .catch(() => {
+        isQuitting = false
+      })
+      .finally(() => {
+        isConfirmingClose = false
       })
   })
 
   win.on('closed', () => {
     if (mainWindow === win) {
       mainWindow = null
+      rendererReadyForExternalOpen = false
+      isDirty = false
+      projectIO.resetActiveProject()
     }
     void projectIO.cleanupAllTransfers()
   })
@@ -293,60 +355,113 @@ function createMainWindow(): BrowserWindow {
   return win
 }
 
-app.whenReady().then(() => {
-  const rendererDir = path.join(__dirname, '../renderer')
-  registerIntonProtocolHandler(rendererDir)
-
-  // Apply strict CSP header (stripping any existing CSP case-insensitively)
-  // without setting a restrictive Permissions-Policy
-  session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
-    const responseHeaders: Record<string, string[]> = {}
-    for (const [headerName, headerValue] of Object.entries(details.responseHeaders ?? {})) {
-      if (headerName.toLowerCase() === 'content-security-policy') continue
-      responseHeaders[headerName] = headerValue
-    }
-    responseHeaders['Content-Security-Policy'] = [activeCspHeader]
-    callback({ responseHeaders })
-  })
-
-  registerIpcHandlers({
-    getMainWindow: () => mainWindow,
-    isDev,
-    devOrigin,
-    projectIO,
-    onDirtyChange: (dirty) => {
-      isDirty = dirty
-      if (mainWindow && !mainWindow.isDestroyed() && process.platform === 'darwin') {
-        mainWindow.setDocumentEdited(dirty)
-      }
-    },
-  })
-
-  Menu.setApplicationMenu(buildApplicationMenu())
-
-  powerMonitor.on('suspend', () => sendPowerEvent('suspend'))
-  powerMonitor.on('resume', () => sendPowerEvent('resume'))
-
-  mainWindow = createMainWindow()
-
-  app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) {
-      mainWindow = createMainWindow()
-    }
-  })
-})
-
-app.on('window-all-closed', () => {
-  if (process.platform !== 'darwin') {
-    app.quit()
+if (!gotSingleInstanceLock) {
+  app.quit()
+} else {
+  const initialIntonPath = extractIntonPathFromArgv(
+    process.argv.slice(app.isPackaged ? 1 : 2),
+    process.cwd(),
+  )
+  if (initialIntonPath) {
+    projectIO.queueExternalOpen(initialIntonPath)
   }
-})
 
-app.on('before-quit', (event) => {
-  if (isQuittingAfterCleanup) return
-  event.preventDefault()
-  isQuittingAfterCleanup = true
-  void projectIO.cleanupAllTransfers().finally(() => {
-    app.quit()
+  // Must execute BEFORE app.whenReady() to capture cold-start macOS Finder launches
+  app.on('open-file', (event, filePath) => {
+    event.preventDefault()
+    handleIncomingExternalFile(filePath)
   })
-})
+
+  app.on('second-instance', (_event, argv, workingDirectory) => {
+    const intonPath = extractIntonPathFromArgv(argv.slice(1), workingDirectory)
+    if (intonPath) {
+      handleIncomingExternalFile(intonPath)
+      return
+    }
+    if (!app.isReady()) return
+    if (!mainWindow || mainWindow.isDestroyed()) {
+      mainWindow = createMainWindow()
+      return
+    }
+    if (mainWindow.isMinimized()) {
+      mainWindow.restore()
+    }
+    mainWindow.show()
+    mainWindow.focus()
+  })
+
+  app.whenReady().then(() => {
+    const rendererDir = path.join(__dirname, '../renderer')
+    registerIntonProtocolHandler(rendererDir)
+
+    // Apply strict CSP header (stripping any existing CSP case-insensitively)
+    // without setting a restrictive Permissions-Policy
+    session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
+      const responseHeaders: Record<string, string[]> = {}
+      for (const [headerName, headerValue] of Object.entries(details.responseHeaders ?? {})) {
+        if (headerName.toLowerCase() === 'content-security-policy') continue
+        responseHeaders[headerName] = headerValue
+      }
+      responseHeaders['Content-Security-Policy'] = [activeCspHeader]
+      callback({ responseHeaders })
+    })
+
+    registerIpcHandlers({
+      getMainWindow: () => mainWindow,
+      isDev,
+      devOrigin,
+      projectIO,
+      getIsDirty: () => isDirty,
+      onDirtyChange: (dirty) => {
+        isDirty = dirty
+        if (mainWindow && !mainWindow.isDestroyed() && process.platform === 'darwin') {
+          mainWindow.setDocumentEdited(dirty)
+        }
+      },
+      onActiveProjectPathChange: (filePath) => {
+        if (process.platform !== 'darwin') return
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.setRepresentedFilename(filePath ?? '')
+        }
+        if (filePath) {
+          app.addRecentDocument(filePath)
+        }
+      },
+      onRendererReadyForExternalOpen: () => {
+        rendererReadyForExternalOpen = true
+      },
+    })
+
+    Menu.setApplicationMenu(buildApplicationMenu())
+
+    powerMonitor.on('suspend', () => sendPowerEvent('suspend'))
+    powerMonitor.on('resume', () => sendPowerEvent('resume'))
+
+    mainWindow = createMainWindow()
+
+    app.on('activate', () => {
+      if (BrowserWindow.getAllWindows().length === 0) {
+        mainWindow = createMainWindow()
+      }
+    })
+  })
+
+  app.on('window-all-closed', () => {
+    if (process.platform !== 'darwin') {
+      app.quit()
+    }
+  })
+
+  app.on('before-quit', () => {
+    isQuitting = true
+  })
+
+  app.on('will-quit', (event) => {
+    if (didCleanupBeforeQuit) return
+    event.preventDefault()
+    didCleanupBeforeQuit = true
+    void projectIO.cleanupAllTransfers().finally(() => {
+      app.quit()
+    })
+  })
+}

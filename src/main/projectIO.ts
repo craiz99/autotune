@@ -1,9 +1,11 @@
 import crypto from 'node:crypto'
+import { constants as fsConstants } from 'node:fs'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import { dialog } from 'electron'
 import type { BrowserWindow } from 'electron'
 import { ASSET_ID_REGEX, PROJECT_SCHEMA_VERSION } from '../shared/types'
+import type { ExternalOpenRequest, OpenProjectResult } from '../shared/types'
 import { createStoreZip, readStoreZip } from '../shared/zipStore'
 
 const MAX_AUDIO_IMPORT_BYTES = 500 * 1024 * 1024 // 500 MB
@@ -15,9 +17,76 @@ const MAX_CONCURRENT_TRANSFERS = 4
 const TRANSFER_IDLE_TTL_MS = 10 * 60 * 1000 // 10 minutes
 const DEFAULT_READ_CHUNK_BYTES = 4 * 1024 * 1024 // 4 MB
 const MAX_READ_CHUNK_BYTES = 16 * 1024 * 1024 // 16 MB
+const INTON_EXT_REGEX = /\.inton$/i
 
 const textEncoder = new TextEncoder()
 const textDecoder = new TextDecoder('utf-8', { fatal: true })
+
+export type IntonPathValidationResult =
+  | { ok: true; realPath: string; projectName: string; size: number }
+  | { ok: false; error: string }
+
+/**
+ * Pure Node-testable validation guard for opening `.inton` project files.
+ * Enforces absolute paths, NUL-byte rejection, symlink-resolved `.inton` extension
+ * on both raw and real paths, regular file type, and file size bounds.
+ */
+export async function validateIntonOpenPath(rawPath: string): Promise<IntonPathValidationResult> {
+  if (typeof rawPath !== 'string' || rawPath.trim().length === 0) {
+    return { ok: false, error: 'Project path must be a non-empty string.' }
+  }
+  if (rawPath.includes('\0')) {
+    return { ok: false, error: 'Project path contains invalid NUL bytes.' }
+  }
+  if (!path.isAbsolute(rawPath)) {
+    return { ok: false, error: 'Project path must be absolute.' }
+  }
+  if (!INTON_EXT_REGEX.test(rawPath)) {
+    return { ok: false, error: 'Only .inton project files can be opened.' }
+  }
+
+  let realPath: string
+  try {
+    realPath = await fs.realpath(rawPath)
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Unable to resolve project file path.',
+    }
+  }
+
+  if (!INTON_EXT_REGEX.test(realPath)) {
+    return { ok: false, error: 'Resolved project target must be a .inton file.' }
+  }
+
+  let stat: Awaited<ReturnType<typeof fs.stat>>
+  try {
+    stat = await fs.stat(realPath)
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Unable to inspect project file.',
+    }
+  }
+
+  if (!stat.isFile()) {
+    return { ok: false, error: 'Selected path is not a regular file.' }
+  }
+  if (stat.size <= 0) {
+    return { ok: false, error: 'Project file is empty.' }
+  }
+  if (stat.size > MAX_PROJECT_FILE_BYTES) {
+    return { ok: false, error: 'Project file exceeds maximum supported size.' }
+  }
+
+  const projectName = path.basename(realPath).replace(INTON_EXT_REGEX, '') || 'Untitled'
+  return {
+    ok: true,
+    realPath,
+    projectName,
+    size: stat.size,
+  }
+}
 
 interface SaveTransferSession {
   targetPath: string
@@ -35,7 +104,15 @@ interface SaveTransferSession {
 
 interface OpenTransferSession {
   assets: Map<string, Uint8Array>
+  pendingFilePath: string
+  pendingProjectId: string | null
   lastActivityMs: number
+}
+
+interface PendingExternalOpen {
+  requestId: string
+  filePath: string
+  filename: string
 }
 
 interface ExportTransferSession {
@@ -75,13 +152,83 @@ function toBuffer(data: Uint8Array): Buffer {
 export class ProjectIOService {
   private activeProjectPath: string | null = null
   private activeProjectId: string | null = null
+  private pendingExternalOpen: PendingExternalOpen | null = null
+  private acceptingExternalOpen = false
   private readonly saveTransfers = new Map<string, SaveTransferSession>()
   private readonly openTransfers = new Map<string, OpenTransferSession>()
   private readonly exportTransfers = new Map<string, ExportTransferSession>()
 
+  getActiveProjectPath(): string | null {
+    return this.activeProjectPath
+  }
+
   resetActiveProject(): void {
     this.activeProjectPath = null
     this.activeProjectId = null
+  }
+
+  queueExternalOpen(filePath: string): ExternalOpenRequest {
+    const requestId = crypto.randomUUID()
+    const filename = path.basename(filePath)
+    this.pendingExternalOpen = { requestId, filePath, filename }
+    return { requestId, filename }
+  }
+
+  peekPendingExternalOpen(): ExternalOpenRequest | null {
+    if (!this.pendingExternalOpen) return null
+    return {
+      requestId: this.pendingExternalOpen.requestId,
+      filename: this.pendingExternalOpen.filename,
+    }
+  }
+
+  consumePendingExternalOpen(): ExternalOpenRequest | null {
+    return this.peekPendingExternalOpen()
+  }
+
+  rejectExternalOpen(requestId: string): void {
+    if (this.pendingExternalOpen && this.pendingExternalOpen.requestId === requestId) {
+      this.pendingExternalOpen = null
+    }
+  }
+
+  async acceptExternalOpen(
+    win: BrowserWindow,
+    requestId: string,
+    isDirty: boolean,
+  ): Promise<OpenProjectResult> {
+    if (this.acceptingExternalOpen) {
+      return { canceled: true }
+    }
+    const pending = this.pendingExternalOpen
+    if (!pending || pending.requestId !== requestId) {
+      return { canceled: true }
+    }
+    this.acceptingExternalOpen = true
+
+    try {
+      if (isDirty) {
+        const { response } = await dialog.showMessageBox(win, {
+          type: 'warning',
+          buttons: ['Discard Changes', 'Cancel'],
+          defaultId: 1,
+          cancelId: 1,
+          title: 'Unsaved Changes',
+          message: 'Discard unsaved changes to open this project?',
+          detail: `Opening "${pending.filename}" will replace your current session and discard unsaved changes.`,
+        })
+        if (response !== 0) {
+          return { canceled: true }
+        }
+      }
+
+      return await this.openProjectFromPath(pending.filePath)
+    } finally {
+      if (this.pendingExternalOpen?.requestId === requestId) {
+        this.pendingExternalOpen = null
+      }
+      this.acceptingExternalOpen = false
+    }
   }
 
   private getTotalActiveTransferCount(): number {
@@ -401,7 +548,7 @@ export class ProjectIOService {
 
       return {
         ok: true,
-        savedName: path.basename(session.targetPath, '.inton'),
+        savedName: path.basename(session.targetPath).replace(INTON_EXT_REGEX, '') || 'Untitled',
         persistedAssetIds: [...session.requiredAssetIds],
       }
     } catch (err) {
@@ -413,45 +560,56 @@ export class ProjectIOService {
     }
   }
 
-  async openProject(win: BrowserWindow): Promise<{
-    canceled: boolean
-    transferId?: string
-    projectJson?: string
-    projectName?: string
-    assetSizes?: Record<string, number>
-    error?: string
-  }> {
+  async openProjectFromPath(rawPath: string): Promise<OpenProjectResult> {
     await this.pruneExpiredTransfers()
     if (this.getTotalActiveTransferCount() >= MAX_CONCURRENT_TRANSFERS) {
       return { canceled: false, error: 'Too many concurrent file transfers in progress.' }
     }
 
-    const result = await dialog.showOpenDialog(win, {
-      title: 'Open Inton Project',
-      properties: ['openFile'],
-      filters: [{ name: 'Inton Project', extensions: ['inton'] }],
-    })
-
-    if (result.canceled || result.filePaths.length === 0) {
-      return { canceled: true }
+    const validated = await validateIntonOpenPath(rawPath)
+    if (!validated.ok) {
+      return { canceled: false, error: validated.error }
     }
 
-    await this.pruneExpiredTransfers()
-    if (this.getTotalActiveTransferCount() >= MAX_CONCURRENT_TRANSFERS) {
-      return { canceled: false, error: 'Too many concurrent file transfers in progress.' }
-    }
-
-    const filePath = result.filePaths[0]
     try {
-      const stat = await fs.stat(filePath)
-      if (!stat.isFile()) {
-        return { canceled: false, error: 'Selected path is not a regular file.' }
-      }
-      if (stat.size > MAX_PROJECT_FILE_BYTES) {
-        return { canceled: false, error: 'Project file exceeds maximum supported size.' }
+      const openFlags =
+        fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0)
+      const handle = await fs.open(validated.realPath, openFlags)
+      let raw: Buffer
+      try {
+        const handleStat = await handle.stat()
+        if (!handleStat.isFile()) {
+          return { canceled: false, error: 'Selected path is not a regular file.' }
+        }
+        if (handleStat.size <= 0) {
+          return { canceled: false, error: 'Project file is empty.' }
+        }
+        if (handleStat.size > MAX_PROJECT_FILE_BYTES) {
+          return { canceled: false, error: 'Project file exceeds maximum supported size.' }
+        }
+
+        const expectedSize = handleStat.size
+        const buf = Buffer.allocUnsafe(expectedSize)
+        let offset = 0
+        while (offset < expectedSize) {
+          const { bytesRead } = await handle.read(buf, offset, expectedSize - offset, offset)
+          if (bytesRead <= 0) {
+            return { canceled: false, error: 'Project file changed unexpectedly while reading.' }
+          }
+          offset += bytesRead
+        }
+
+        const extraProbe = Buffer.allocUnsafe(1)
+        const extraRead = await handle.read(extraProbe, 0, 1, offset)
+        if (extraRead.bytesRead > 0) {
+          return { canceled: false, error: 'Project file changed unexpectedly while reading.' }
+        }
+
+        raw = buf
+      } finally {
+        await handle.close().catch(() => undefined)
       }
 
-      const raw = await fs.readFile(filePath)
       const entries = readStoreZip(new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength))
 
       const projectJsonBytes = entries.get('project.json')
@@ -478,23 +636,37 @@ export class ProjectIOService {
         if (entryPath === 'project.json') continue
         const match = /^assets\/([^/]+)\.wav$/.exec(entryPath)
         if (!match) continue
+        if (assets.size >= MAX_REQUIRED_ASSETS) {
+          return { canceled: false, error: 'Project archive exceeds maximum asset count.' }
+        }
         const assetId = match[1]
         assertValidAssetId(assetId)
+        if (data.byteLength > MAX_ASSET_BYTES) {
+          return { canceled: false, error: `Asset ${assetId} exceeds 500 MB limit.` }
+        }
         assets.set(assetId, data)
         assetSizes[assetId] = data.byteLength
       }
 
+      await this.pruneExpiredTransfers()
+      if (this.getTotalActiveTransferCount() >= MAX_CONCURRENT_TRANSFERS) {
+        return { canceled: false, error: 'Too many concurrent file transfers in progress.' }
+      }
+
       const transferId = crypto.randomUUID()
-      this.openTransfers.set(transferId, { assets, lastActivityMs: Date.now() })
-      this.activeProjectPath = filePath
       const parsedId = typeof parsed.id === 'string' ? parsed.id.trim() : ''
-      this.activeProjectId = parsedId.length > 0 ? parsedId : null
+      this.openTransfers.set(transferId, {
+        assets,
+        pendingFilePath: validated.realPath,
+        pendingProjectId: parsedId.length > 0 ? parsedId : null,
+        lastActivityMs: Date.now(),
+      })
 
       return {
         canceled: false,
         transferId,
         projectJson,
-        projectName: path.basename(filePath, '.inton'),
+        projectName: validated.projectName,
         assetSizes,
       }
     } catch (err) {
@@ -503,6 +675,36 @@ export class ProjectIOService {
         error: err instanceof Error ? err.message : 'Failed to open project file.',
       }
     }
+  }
+
+  commitProjectOpen(req: { transferId: string }): { ok: boolean; error?: string } {
+    const session = this.openTransfers.get(req.transferId)
+    if (!session) {
+      return { ok: false, error: 'Unknown or expired open transferId.' }
+    }
+    this.openTransfers.delete(req.transferId)
+    this.activeProjectPath = session.pendingFilePath
+    this.activeProjectId = session.pendingProjectId
+    return { ok: true }
+  }
+
+  async openProject(win: BrowserWindow): Promise<OpenProjectResult> {
+    await this.pruneExpiredTransfers()
+    if (this.getTotalActiveTransferCount() >= MAX_CONCURRENT_TRANSFERS) {
+      return { canceled: false, error: 'Too many concurrent file transfers in progress.' }
+    }
+
+    const result = await dialog.showOpenDialog(win, {
+      title: 'Open Inton Project',
+      properties: ['openFile'],
+      filters: [{ name: 'Inton Project', extensions: ['inton'] }],
+    })
+
+    if (result.canceled || result.filePaths.length === 0) {
+      return { canceled: true }
+    }
+
+    return this.openProjectFromPath(result.filePaths[0])
   }
 
   async readProjectAssetChunk(req: {

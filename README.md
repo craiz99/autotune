@@ -11,7 +11,39 @@ It combines multi-track vocal recording and backing-track playback with non-dest
 - **macOS 12 (Monterey) or later** — Apple Silicon (`arm64`) or Intel (`x64`)
 - **Node.js 20+** and **npm 10+**
 - **Zero C++ / `node-gyp` compilation required for `npm run dev`** — all DSP, WAV encoding, and `.inton` archive logic is pure TypeScript.
-- **Packaging (`npm run build:mac`)** invokes Apple's `codesign` utility (included with Xcode Command Line Tools; install via `xcode-select --install` if not already present).
+- **Packaging & Standalone Install (`npm run install:mac` / `npm run build:mac`)** invoke Apple's `codesign` utility (included with Xcode Command Line Tools; install via `xcode-select --install` if not already present).
+
+---
+
+## Install Standalone Mac App (No Terminal Needed)
+
+Install **Inton** directly as a native macOS app with its Swiss squircle icon — launch anytime from **Spotlight (`⌘Space` → `Inton`)**, your **Dock**, or by **double-clicking any `.inton` project file in Finder**, with no terminal open:
+
+```bash
+git clone https://github.com/craiz99/autotune.git autotune
+cd autotune
+npm install
+npm run install:mac
+```
+
+What `npm run install:mac` does automatically:
+- Detects your Mac's native architecture (`arm64` Apple Silicon or `x64` Intel, even when Node runs under Rosetta).
+- Builds the production bundle and fast `dir` app package (skipping slow `.dmg` compression) with inside-out ad-hoc signing (`scripts/adhoc-sign.mjs` — no paid Apple Developer certificate required).
+- Safely stages and atomically installs **`/Applications/Inton.app`** (automatically falling back to `~/Applications/Inton.app` if `/Applications` is not writable), registers LaunchServices for `.inton` Finder double-click, and launches **Inton**.
+
+Useful installer options:
+
+```bash
+npm run install:mac -- --no-launch            # Install without launching Inton afterward
+npm run install:mac -- --dir ~/Applications   # Install to a custom folder
+npm run install:mac -- --arch arm64           # Override architecture (arm64 or x64)
+npm run install:mac -- --force-quit           # Force-quit a running Inton.app if needed
+```
+
+> **Re-installing after pulling updates**: Every local ad-hoc rebuild changes `Inton.app`'s code-directory hash (`cdhash`). If macOS streams silence after reinstalling even though Microphone is enabled in System Settings, reset TCC once and relaunch:
+> ```bash
+> tccutil reset Microphone com.inton.daw
+> ```
 
 ---
 
@@ -80,7 +112,7 @@ Replace `dist/mac-arm64/Inton.app` with `dist/mac/Inton.app` on Intel Macs:
 ```bash
 # Verify the inside-out ad-hoc code signature
 codesign -dvv dist/mac-arm64/Inton.app
-codesign --verify --strict --verbose=2 dist/mac-arm64/Inton.app
+codesign --verify --deep --strict --verbose=2 dist/mac-arm64/Inton.app
 
 # If macOS Gatekeeper flags a copied unsigned bundle, clear quarantine attributes
 xattr -cr dist/mac-arm64/Inton.app
@@ -99,10 +131,12 @@ tccutil reset Microphone com.inton.daw
 ## Scripts & Testing
 
 ```bash
-npm run typecheck   # Strict TypeScript check (main, preload, renderer, DSP, tests)
-npm test            # Vitest Layer 1 + Layer 2 DSP, codec, music theory & store tests
-npm run build       # Production Electron + Vite build + worker/worklet verification
-npm run test:e2e    # Playwright real Electron fake-mic end-to-end audio & export tests
+npm run typecheck      # Strict TypeScript check (main, preload, renderer, DSP, tests)
+npm test               # Vitest unit suites (DSP, codec, music theory, icon, store, audio & tests/main/)
+npm run build          # Production Electron + Vite build + worker/worklet verification
+npm run test:e2e       # Playwright real Electron fake-mic end-to-end audio & export tests
+npm run install:mac    # 1-command native-arch build & atomic install into /Applications/Inton.app
+npm run generate:icon  # Regenerate build/icon.png (1024x1024 squircle) & 8-chunk build/icon.icns
 ```
 
 ---

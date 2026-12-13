@@ -264,10 +264,26 @@ export const App: React.FC = () => {
     applyFrameRef.current(performance.now(), true)
   }, [])
 
-  // Initialize & dispose AudioEngine once on mount/unmount
+  // Initialize & dispose AudioEngine once on mount/unmount, then wire Finder .inton open handshake
   useEffect(() => {
+    let cancelled = false
     audioEngine.init()
+
+    const api = window.intonApi
+    const unsubExternalOpen = api?.onExternalOpenRequest((req) => {
+      void audioEngine.handleExternalOpenRequest(req)
+    })
+    if (api?.consumePendingOpenFile) {
+      void api.consumePendingOpenFile().then((pending) => {
+        if (!cancelled && pending) {
+          void audioEngine.handleExternalOpenRequest(pending)
+        }
+      })
+    }
+
     return () => {
+      cancelled = true
+      unsubExternalOpen?.()
       audioEngine.dispose()
     }
   }, [])

@@ -1,6 +1,6 @@
 import { contextBridge, ipcRenderer } from 'electron'
 import type { IpcRendererEvent } from 'electron'
-import type { IntonApi, MenuAction } from '../shared/types'
+import type { ExternalOpenRequest, IntonApi, MenuAction } from '../shared/types'
 
 const hasDevFlag =
   typeof process !== 'undefined' &&
@@ -54,6 +54,22 @@ const intonApi: IntonApi = {
     return ipcRenderer.invoke('inton:openProject')
   },
 
+  commitProjectOpen(req) {
+    return ipcRenderer.invoke('inton:commitProjectOpen', req)
+  },
+
+  consumePendingOpenFile() {
+    return ipcRenderer.invoke('inton:consumePendingOpenFile')
+  },
+
+  acceptExternalOpen(req) {
+    return ipcRenderer.invoke('inton:acceptExternalOpen', req)
+  },
+
+  rejectExternalOpen(req) {
+    return ipcRenderer.invoke('inton:rejectExternalOpen', req)
+  },
+
   readProjectAssetChunk(req) {
     return ipcRenderer.invoke('inton:readProjectAssetChunk', req)
   },
@@ -95,6 +111,16 @@ const intonApi: IntonApi = {
     ipcRenderer.on('inton:powerEvent', listener)
     return () => {
       ipcRenderer.removeListener('inton:powerEvent', listener)
+    }
+  },
+
+  onExternalOpenRequest(cb: (req: ExternalOpenRequest) => void) {
+    const listener = (_event: IpcRendererEvent, req: ExternalOpenRequest) => {
+      cb(req)
+    }
+    ipcRenderer.on('inton:externalOpenRequest', listener)
+    return () => {
+      ipcRenderer.removeListener('inton:externalOpenRequest', listener)
     }
   },
 }
