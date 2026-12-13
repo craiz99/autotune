@@ -1,0 +1,55 @@
+:root {
+  /* Warm Matte Light Swiss / Dieter Rams Braun Palette */
+  --bg-canvas: #F4F3EE;
+  --bg-surface: #FFFFFF;
+  --bg-subtle: #ECEAE3;
+  --bg-hover: #E4E1D8;
+  --bg-lane-alt: #F8F7F3;
+
+  /* Architectural Hairlines — zero drop shadows */
+  --border-hairline: #D4D2C9;
+  --border-strong: #B8B5AA;
+
+  /* Typographic Inks */
+  --ink-primary: #141413;
+  --ink-primary-hover: #2C2C2A;
+  --ink-active-hover: #262624;
+  --ink-secondary: #52504A;
+  --ink-muted: #66645C;
+
+  /* Single Functional Swiss Accent */
+  --accent-red: #D92B2B;
+  --accent-red-hover: #BE2222;
+  --accent-red-soft: rgba(217, 43, 43, 0.12);
+  --accent-amber: #B26A00;
+  --accent-amber-soft: rgba(178, 106, 0, 0.11);
+  --accent-green: #1E7A46;
+  --accent-green-soft: rgba(30, 122, 70, 0.11);
+
+  /* Overlays, Gridlines & Canvas Accents */
+  --border-grid: rgba(212, 210, 201, 0.55);
+  --bg-lane-selected: rgba(255, 255, 255, 0.38);
+  --bg-scrim: rgba(20, 20, 19, 0.24);
+  --bg-drop-overlay: rgba(244, 243, 238, 0.88);
+  --pitch-raw-line: #8E8B82;
+  --contour-out-lane: #F7F6F1;
+  --contour-grid-in: #E4E2DA;
+  --contour-grid-out: #EEECE5;
+  --waveform-ink: #232321;
+  --waveform-baseline: #E4E2DA;
+
+  /* Crisp Radii */
+  --radius-xs: 2px;
+  --radius-sm: 4px;
+
+  /* Typography */
+  --font-sans: 'Helvetica Neue', 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  --font-mono: 'SF Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  /* Layout Dimensions */
+  --topbar-height: 54px;
+  --track-header-width: 248px;
+  --track-row-height: 86px;
+  --ruler-height: 28px;
+  --inspector-height: 272px;
+}

@@ -1,0 +1,571 @@
+import React, { useEffect, useRef, useState } from 'react'
+import { audioEngine } from '../audio/audioEngine'
+import type { MenuAction } from '../shared/types'
+import { useDawStore } from '../store/dawStore'
+import { ExportModal } from './components/ExportModal'
+import { InspectorPanel } from './components/InspectorPanel'
+import type { ContourPlayheadMeta } from './components/PitchContourCanvas'
+import { StatusBanner } from './components/StatusBanner'
+import { Timeline } from './components/Timeline'
+import { TopBar } from './components/TopBar'
+
+const MAX_DROP_FILE_BYTES = 500 * 1024 * 1024
+const TEXT_READOUT_INTERVAL_MS = 66 // ~15 Hz throttle for DOM text updates
+
+function formatTimecode(sec: number): string {
+  const safe = Math.max(0, Number.isFinite(sec) ? sec : 0)
+  const mins = Math.floor(safe / 60)
+  const secs = Math.floor(safe % 60)
+  const centis = Math.floor((safe - Math.floor(safe)) * 100)
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}.${String(centis).padStart(2, '0')}`
+}
+
+const NON_TEXT_INPUT_TYPES = new Set([
+  'range',
+  'button',
+  'checkbox',
+  'radio',
+  'submit',
+  'reset',
+  'file',
+])
+
+function isEditableTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false
+  if (target instanceof HTMLInputElement) {
+    return !NON_TEXT_INPUT_TYPES.has(target.type)
+  }
+  const tag = target.tagName
+  if (tag === 'TEXTAREA' || tag === 'SELECT') return true
+  if (target.isContentEditable) return true
+  if (target.getAttribute('role') === 'textbox') return true
+  return false
+}
+
+function shapeMeterPeak(linearPeak: number): number {
+  if (!Number.isFinite(linearPeak) || linearPeak <= 0.0005) return 0
+  return Math.min(1, Math.pow(Math.min(1.2, linearPeak), 0.65))
+}
+
+export const App: React.FC = () => {
+  const isPlaying = useDawStore((s) => s.isPlaying)
+  const isRecording = useDawStore((s) => s.isRecording)
+  const isCountingIn = useDawStore((s) => s.isCountingIn)
+  const isMicPopoverOpen = useDawStore((s) => s.isMicPopoverOpen)
+  const playheadSec = useDawStore((s) => s.playheadSec)
+  const zoomPxPerSec = useDawStore((s) => s.zoomPxPerSec)
+  const selectedTrackId = useDawStore((s) => s.selectedTrackId)
+
+  const [isDragOver, setIsDragOver] = useState(false)
+
+  // Mutable DOM refs driven strictly by the single rAF loop outside React
+  const timecodeRef = useRef<HTMLSpanElement | null>(null)
+  const playheadRef = useRef<HTMLDivElement | null>(null)
+  const trackMeterElsRef = useRef<Map<string, HTMLDivElement>>(new Map())
+  const masterMeterLRef = useRef<HTMLDivElement | null>(null)
+  const masterMeterRRef = useRef<HTMLDivElement | null>(null)
+  const micMeterElsRef = useRef<Map<number, HTMLDivElement>>(new Map())
+  const liveRecClipRef = useRef<HTMLDivElement | null>(null)
+  const liveRecCanvasRef = useRef<HTMLCanvasElement | null>(null)
+  const liveNoteRef = useRef<HTMLSpanElement | null>(null)
+  const liveCentsRef = useRef<HTMLSpanElement | null>(null)
+  const pitchPlayheadRef = useRef<HTMLDivElement | null>(null)
+  const contourMetaRef = useRef<ContourPlayheadMeta | null>(null)
+  const grReadoutRef = useRef<HTMLSpanElement | null>(null)
+  const grBarRef = useRef<HTMLDivElement | null>(null)
+
+  const rafIdRef = useRef<number | null>(null)
+  const lastTextTsRef = useRef<number>(0)
+
+  // Initialize & dispose AudioEngine once on mount/unmount
+  // (audioEngine subscribes to dawStore and syncs isDirty with Electron main process)
+  useEffect(() => {
+    audioEngine.init()
+    return () => {
+      audioEngine.dispose()
+    }
+  }, [])
+
+  // Native macOS menu actions via preload IPC
+  useEffect(() => {
+    const unsub = window.intonApi?.onMenuAction((action: MenuAction) => {
+      const store = useDawStore.getState()
+      switch (action) {
+        case 'new-project':
+          if (store.isRecording || store.isCountingIn) return
+          audioEngine.stop()
+          store.newProject()
+          void window.intonApi?.resetActiveProject()
+          break
+        case 'open-project':
+          if (store.isRecording || store.isCountingIn) return
+          void audioEngine.openProject()
+          break
+        case 'save-project':
+          if (store.isRecording || store.isCountingIn) return
+          void audioEngine.saveProject(false)
+          break
+        case 'save-project-as':
+          if (store.isRecording || store.isCountingIn) return
+          void audioEngine.saveProject(true)
+          break
+        case 'import-audio':
+          if (store.isRecording || store.isCountingIn) return
+          void (async () => {
+            const res = await window.intonApi?.openAudioFileDialog()
+            if (!res || res.canceled) return
+            if (res.error) {
+              store.setActiveBanner({ type: 'error', message: res.error })
+              return
+            }
+            if (res.name && res.data) {
+              await audioEngine.importAudioBuffer(res.name, res.data)
+            }
+          })()
+          break
+        case 'export-wav':
+          if (store.isRecording || store.isCountingIn) return
+          store.setExportModalOpen(true)
+          break
+        case 'load-demo':
+          if (store.isRecording || store.isCountingIn) return
+          void audioEngine.loadDemoSession()
+          break
+        case 'undo':
+          if (isEditableTarget(document.activeElement)) {
+            document.execCommand('undo')
+            return
+          }
+          if (store.isExportModalOpen || store.isCountingIn || store.isRecording) return
+          store.undo()
+          break
+        case 'redo':
+          if (isEditableTarget(document.activeElement)) {
+            document.execCommand('redo')
+            return
+          }
+          if (store.isExportModalOpen || store.isCountingIn || store.isRecording) return
+          store.redo()
+          break
+      }
+    })
+    return () => {
+      unsub?.()
+    }
+  }, [])
+
+  // Global keyboard shortcuts gated by isEditableTarget
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      const mod = e.metaKey || e.ctrlKey
+      const key = e.key.toLowerCase()
+      const store = useDawStore.getState()
+
+      // Cmd/Ctrl+S works anywhere
+      if (mod && key === 's') {
+        e.preventDefault()
+        if (!store.isRecording && !store.isCountingIn) {
+          void audioEngine.saveProject(e.shiftKey)
+        }
+        return
+      }
+
+      if (isEditableTarget(e.target)) return
+
+      // Skip transport, clip & undo shortcuts while modal dialog is open
+      if (store.isExportModalOpen) return
+
+      // Undo / Redo
+      if (mod && key === 'z') {
+        e.preventDefault()
+        if (store.isRecording || store.isCountingIn) return
+        if (e.shiftKey) {
+          store.redo()
+        } else {
+          store.undo()
+        }
+        return
+      }
+
+      if (e.code === 'Space' && !mod && !e.altKey) {
+        e.preventDefault()
+        if (store.isRecording || store.isCountingIn) {
+          void audioEngine.stopRecording()
+        } else if (store.isPlaying) {
+          audioEngine.pause()
+        } else {
+          void audioEngine.play()
+        }
+        return
+      }
+
+      if (key === 'r' && !mod && !e.altKey && !e.shiftKey) {
+        e.preventDefault()
+        if (store.isRecording || store.isCountingIn) {
+          void audioEngine.stopRecording()
+        } else {
+          void audioEngine.startRecording()
+        }
+        return
+      }
+
+      if (key === 's' && !mod && !e.altKey && !e.shiftKey) {
+        if (store.isRecording || store.isCountingIn) return
+        if (store.selectedTrackId && store.selectedClipId) {
+          e.preventDefault()
+          const currentSec = audioEngine.telemetry.isAudioActive
+            ? audioEngine.telemetry.playheadSec
+            : store.playheadSec
+          store.splitClipAt(store.selectedTrackId, store.selectedClipId, currentSec)
+        }
+        return
+      }
+
+      if (key === 'm' && !mod && !e.altKey && !e.shiftKey) {
+        if (store.selectedTrackId) {
+          e.preventDefault()
+          store.toggleTrackMute(store.selectedTrackId)
+        }
+        return
+      }
+
+      if ((e.key === 'Delete' || e.key === 'Backspace') && !mod && !e.altKey) {
+        if (store.isRecording || store.isCountingIn) return
+        if (store.selectedTrackId && store.selectedClipId) {
+          e.preventDefault()
+          store.deleteClip(store.selectedTrackId, store.selectedClipId)
+        }
+      }
+    }
+
+    window.addEventListener('keydown', handleKeyDown)
+    return () => window.removeEventListener('keydown', handleKeyDown)
+  }, [])
+
+  // Window-level drag-and-drop audio import (prevents browser navigation)
+  useEffect(() => {
+    let dragDepth = 0
+
+    const onDragEnter = (e: DragEvent) => {
+      e.preventDefault()
+      dragDepth++
+      if (e.dataTransfer?.types.includes('Files')) {
+        setIsDragOver(true)
+      }
+    }
+
+    const onDragOver = (e: DragEvent) => {
+      e.preventDefault()
+      if (e.dataTransfer) {
+        e.dataTransfer.dropEffect = 'copy'
+      }
+    }
+
+    const onDragLeave = (e: DragEvent) => {
+      e.preventDefault()
+      dragDepth = Math.max(0, dragDepth - 1)
+      if (dragDepth === 0) {
+        setIsDragOver(false)
+      }
+    }
+
+    const onDrop = (e: DragEvent) => {
+      e.preventDefault()
+      dragDepth = 0
+      setIsDragOver(false)
+
+      const store = useDawStore.getState()
+      if (store.isRecording || store.isCountingIn) return
+      const files = Array.from(e.dataTransfer?.files ?? [])
+      if (files.length === 0) return
+
+      void (async () => {
+        for (const file of files) {
+          if (file.size > MAX_DROP_FILE_BYTES) {
+            store.setActiveBanner({
+              type: 'error',
+              message: `${file.name} exceeds the 500 MB import limit.`,
+            })
+            continue
+          }
+          try {
+            const buf = await file.arrayBuffer()
+            await audioEngine.importAudioBuffer(file.name, buf)
+          } catch (err) {
+            store.setActiveBanner({
+              type: 'error',
+              message: `Could not import ${file.name}: ${err instanceof Error ? err.message : String(err)}`,
+            })
+          }
+        }
+      })()
+    }
+
+    window.addEventListener('dragenter', onDragEnter)
+    window.addEventListener('dragover', onDragOver)
+    window.addEventListener('dragleave', onDragLeave)
+    window.addEventListener('drop', onDrop)
+    return () => {
+      window.removeEventListener('dragenter', onDragEnter)
+      window.removeEventListener('dragover', onDragOver)
+      window.removeEventListener('dragleave', onDragLeave)
+      window.removeEventListener('drop', onDrop)
+    }
+  }, [])
+
+  // Single rAF telemetry loop driving 60fps DOM refs outside React state
+  useEffect(() => {
+    let cancelled = false
+    const accentRed =
+      getComputedStyle(document.documentElement).getPropertyValue('--accent-red').trim() ||
+      '#D92B2B'
+
+    const applyFrame = (now: number, forceText: boolean) => {
+      const t = audioEngine.telemetry
+      const store = useDawStore.getState()
+      const zoom = store.zoomPxPerSec
+      const activeSec = t.isAudioActive || store.isPlaying || store.isRecording
+        ? t.playheadSec
+        : store.playheadSec
+
+      // 1. Timeline Playhead (translate3d)
+      if (playheadRef.current) {
+        const px = Math.max(0, activeSec * zoom)
+        playheadRef.current.style.transform = `translate3d(${px.toFixed(2)}px, 0, 0)`
+      }
+
+      // 2. Pitch Contour Playhead overlay
+      if (pitchPlayheadRef.current) {
+        const meta = contourMetaRef.current
+        const parentW = pitchPlayheadRef.current.parentElement?.clientWidth ?? 0
+        if (
+          meta &&
+          parentW > 40 &&
+          activeSec >= meta.timelineStart &&
+          activeSec <= meta.timelineStart + meta.duration
+        ) {
+          const frac = (activeSec - meta.timelineStart) / Math.max(0.05, meta.duration)
+          const x = 32 + frac * (parentW - 40)
+          pitchPlayheadRef.current.style.opacity = '1'
+          pitchPlayheadRef.current.style.transform = `translate3d(${x.toFixed(2)}px, 0, 0)`
+        } else {
+          pitchPlayheadRef.current.style.opacity = '0'
+        }
+      }
+
+      // 3. Per-track vertical peak meters
+      for (const [trackId, el] of trackMeterElsRef.current.entries()) {
+        const peak = t.isAudioActive ? (t.trackPeaks.get(trackId) ?? 0) : 0
+        const shaped = shapeMeterPeak(peak)
+        el.style.transform = `scaleY(${shaped.toFixed(3)})`
+        el.style.backgroundColor = peak >= 0.98 ? 'var(--accent-red)' : 'var(--ink-primary)'
+      }
+
+      // 4. Master stereo peak meters
+      const peakL = t.isAudioActive ? t.masterPeakL : 0
+      const peakR = t.isAudioActive ? t.masterPeakR : 0
+      if (masterMeterLRef.current) {
+        masterMeterLRef.current.style.transform = `scaleX(${shapeMeterPeak(peakL).toFixed(3)})`
+        masterMeterLRef.current.style.backgroundColor =
+          peakL >= 0.98 ? 'var(--accent-red)' : 'var(--ink-primary)'
+      }
+      if (masterMeterRRef.current) {
+        masterMeterRRef.current.style.transform = `scaleX(${shapeMeterPeak(peakR).toFixed(3)})`
+        masterMeterRRef.current.style.backgroundColor =
+          peakR >= 0.98 ? 'var(--accent-red)' : 'var(--ink-primary)'
+      }
+
+      // 5. Mic Popover live input meters
+      if (store.isMicPopoverOpen) {
+        for (const [chIdx, el] of micMeterElsRef.current.entries()) {
+          const peak = t.inputChannelPeaks[chIdx] ?? 0
+          el.style.transform = `scaleX(${shapeMeterPeak(peak).toFixed(3)})`
+          el.style.backgroundColor = peak >= 0.98 ? 'var(--accent-red)' : 'var(--ink-primary)'
+        }
+      }
+
+      // 6. Live recording clip preview geometry & waveform
+      if (liveRecClipRef.current) {
+        if (t.liveRecordingTrackId && t.liveRecordingDurationSec > 0) {
+          const leftPx = Math.max(0, t.liveRecordingStartSec * zoom)
+          const widthPx = Math.max(10, t.liveRecordingDurationSec * zoom)
+          liveRecClipRef.current.style.opacity = '1'
+          liveRecClipRef.current.style.left = `${leftPx.toFixed(1)}px`
+          liveRecClipRef.current.style.width = `${widthPx.toFixed(1)}px`
+
+          const recCanvas = liveRecCanvasRef.current
+          if (recCanvas && t.liveRecordingPeaks.length > 0) {
+            const w = Math.max(10, Math.floor(widthPx))
+            const h = Math.max(20, recCanvas.clientHeight || 50)
+            if (recCanvas.width !== w || recCanvas.height !== h) {
+              recCanvas.width = w
+              recCanvas.height = h
+            }
+            const rctx = recCanvas.getContext('2d')
+            if (rctx) {
+              rctx.clearRect(0, 0, w, h)
+              rctx.fillStyle = accentRed
+              const peaks = t.liveRecordingPeaks
+              const midY = h * 0.5
+              const maxAmp = h * 0.42
+              const count = Math.min(peaks.length, Math.max(1, Math.floor(w / 2)))
+              for (let i = 0; i < count; i++) {
+                const pIdx = Math.floor((i / count) * peaks.length)
+                const amp = Math.max(1, Math.min(1, peaks[pIdx]) * maxAmp)
+                const x = (i / count) * w
+                rctx.fillRect(x, midY - amp, 1.3, amp * 2)
+              }
+            }
+          }
+        } else {
+          liveRecClipRef.current.style.opacity = store.isCountingIn ? '1' : '0'
+          if (store.isCountingIn) {
+            const leftPx = Math.max(0, store.playheadSec * zoom)
+            liveRecClipRef.current.style.left = `${leftPx.toFixed(1)}px`
+            liveRecClipRef.current.style.width = '76px'
+          }
+        }
+      }
+
+      // 7. Throttled ~15Hz DOM text readouts
+      if (forceText || now - lastTextTsRef.current >= TEXT_READOUT_INTERVAL_MS) {
+        lastTextTsRef.current = now
+
+        if (timecodeRef.current) {
+          timecodeRef.current.textContent = formatTimecode(activeSec)
+        }
+
+        const selTrackId = store.selectedTrackId
+        const grDb =
+          t.isAudioActive && selTrackId ? (t.trackGainReductionDb.get(selTrackId) ?? 0) : 0
+        const absGr = Math.abs(grDb)
+        if (grReadoutRef.current) {
+          grReadoutRef.current.textContent = `GR \u2212${absGr.toFixed(1)} dB`
+        }
+        if (grBarRef.current) {
+          const normGr = Math.min(1, absGr / 18)
+          grBarRef.current.style.transform = `scaleX(${normGr.toFixed(3)})`
+        }
+
+        if (liveNoteRef.current) {
+          liveNoteRef.current.textContent =
+            t.isAudioActive && t.liveDetectedNote ? t.liveDetectedNote : '--'
+        }
+        if (liveCentsRef.current) {
+          if (t.isAudioActive && t.liveCentsDeviation !== null && Number.isFinite(t.liveCentsDeviation)) {
+            const rounded = Math.round(t.liveCentsDeviation)
+            const sign = rounded > 0 ? '+' : rounded < 0 ? '\u2212' : ''
+            liveCentsRef.current.textContent = `${sign}${Math.abs(rounded)}¢`
+            liveCentsRef.current.style.color =
+              liveCentsRef.current.dataset.processingActive === 'true'
+                ? 'var(--accent-red)'
+                : 'var(--ink-secondary)'
+          } else {
+            liveCentsRef.current.textContent = '0¢'
+            liveCentsRef.current.style.color = 'var(--ink-muted)'
+          }
+        }
+      }
+    }
+
+    const shouldRun =
+      isPlaying ||
+      isRecording ||
+      isCountingIn ||
+      isMicPopoverOpen ||
+      audioEngine.telemetry.isAudioActive
+
+    // Always sync immediately on state/playhead/zoom updates
+    applyFrame(performance.now(), true)
+
+    if (!shouldRun) {
+      return
+    }
+
+    const tick = (now: number) => {
+      if (cancelled) return
+      applyFrame(now, false)
+      const s = useDawStore.getState()
+      if (
+        audioEngine.telemetry.isAudioActive ||
+        s.isPlaying ||
+        s.isRecording ||
+        s.isCountingIn ||
+        s.isMicPopoverOpen
+      ) {
+        rafIdRef.current = requestAnimationFrame(tick)
+      } else {
+        // Final settle pass so meters zero cleanly, then idle
+        applyFrame(now, true)
+        rafIdRef.current = null
+      }
+    }
+
+    rafIdRef.current = requestAnimationFrame(tick)
+
+    return () => {
+      cancelled = true
+      if (rafIdRef.current !== null) {
+        cancelAnimationFrame(rafIdRef.current)
+        rafIdRef.current = null
+      }
+    }
+  }, [
+    isPlaying,
+    isRecording,
+    isCountingIn,
+    isMicPopoverOpen,
+    playheadSec,
+    zoomPxPerSec,
+    selectedTrackId,
+  ])
+
+  return (
+    <div
+      data-testid="inton-app"
+      className="flex flex-col w-screen h-screen overflow-hidden"
+      style={{ backgroundColor: 'var(--bg-canvas)' }}
+    >
+      <TopBar timecodeRef={timecodeRef} micMeterElsRef={micMeterElsRef} />
+
+      <StatusBanner />
+
+      <Timeline
+        playheadRef={playheadRef}
+        trackMeterElsRef={trackMeterElsRef}
+        masterMeterLRef={masterMeterLRef}
+        masterMeterRRef={masterMeterRRef}
+        liveRecClipRef={liveRecClipRef}
+        liveRecCanvasRef={liveRecCanvasRef}
+      />
+
+      <InspectorPanel
+        liveNoteRef={liveNoteRef}
+        liveCentsRef={liveCentsRef}
+        pitchPlayheadRef={pitchPlayheadRef}
+        contourMetaRef={contourMetaRef}
+        grReadoutRef={grReadoutRef}
+        grBarRef={grBarRef}
+      />
+
+      <ExportModal />
+
+      {isDragOver && (
+        <div className="drop-overlay" aria-live="polite">
+          <div
+            className="px-6 py-4 rounded-[4px] border text-center"
+            style={{
+              backgroundColor: 'var(--bg-surface)',
+              borderColor: 'var(--ink-primary)',
+            }}
+          >
+            <div className="sw-section-label mb-1">DROP AUDIO TO IMPORT</div>
+            <div style={{ fontSize: '11px', color: 'var(--ink-secondary)' }}>
+              WAV · MP3 · M4A · AIFF · FLAC — creates a new backing track
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}

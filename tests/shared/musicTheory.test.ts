@@ -1,0 +1,145 @@
+import { describe, expect, it } from 'vitest'
+import {
+  buildScaleMask,
+  clamp,
+  ensureNonEmptyMask,
+  findNearestAllowedMidi,
+  getEffectiveNoteMask,
+  getEffectivePitchParams,
+  getScaleLabel,
+  hashPitchSettings,
+  hzToMidi,
+  isPitchProcessingActive,
+  midiToHz,
+  midiToNoteName,
+  SCALE_DEFINITIONS,
+} from '@shared/musicTheory'
+import { createDefaultPitchSettings, type EffectivePitchParams } from '@shared/types'
+
+describe('musicTheory', () => {
+  it('converts MIDI <-> Hz accurately across vocal range', () => {
+    expect(midiToHz(69)).toBeCloseTo(440, 6)
+    expect(midiToHz(60)).toBeCloseTo(261.625565, 4)
+    expect(hzToMidi(440)).toBeCloseTo(69, 6)
+    expect(hzToMidi(220)).toBeCloseTo(57, 6)
+    expect(hzToMidi(880)).toBeCloseTo(81, 6)
+    expect(Number.isNaN(hzToMidi(0))).toBe(true)
+    expect(Number.isNaN(hzToMidi(-100))).toBe(true)
+  })
+
+  it('formats MIDI note names accurately', () => {
+    expect(midiToNoteName(60)).toBe('C4')
+    expect(midiToNoteName(69)).toBe('A4')
+    expect(midiToNoteName(57)).toBe('A3')
+    expect(midiToNoteName(61)).toBe('C#4')
+    expect(midiToNoteName(Number.NaN)).toBe('--')
+  })
+
+  it('builds accurate scale masks for all supported scales and keys', () => {
+    // C Major: C, D, E, F, G, A, B
+    expect(buildScaleMask(0, 'major')).toEqual([
+      true, false, true, false, true, true, false, true, false, true, false, true,
+    ])
+    // A Natural Minor (root 9): A, B, C, D, E, F, G (same pitch classes as C major)
+    expect(buildScaleMask(9, 'naturalMinor')).toEqual(buildScaleMask(0, 'major'))
+    // C Major Pentatonic: C, D, E, G, A
+    expect(buildScaleMask(0, 'majorPentatonic')).toEqual([
+      true, false, true, false, true, false, false, true, false, true, false, false,
+    ])
+    for (const def of SCALE_DEFINITIONS) {
+      const mask = buildScaleMask(3, def.id)
+      expect(mask.filter(Boolean).length).toBe(def.intervals.length)
+      expect(getScaleLabel(def.id)).toBe(def.label)
+    }
+  })
+
+  it('guarantees non-empty note mask even when custom mask is all false or invalid', () => {
+    const allFalse = new Array<boolean>(12).fill(false)
+    expect(ensureNonEmptyMask(allFalse).every(Boolean)).toBe(true)
+    expect(ensureNonEmptyMask(undefined).every(Boolean)).toBe(true)
+    expect(ensureNonEmptyMask([true, false]).every(Boolean)).toBe(true)
+  })
+
+  it('computes effective note mask for chromatic, scale (project & override), and custom modes', () => {
+    const pitch = createDefaultPitchSettings('vocal')
+    pitch.mode = 'chromatic'
+    expect(getEffectiveNoteMask(0, 'major', pitch).every(Boolean)).toBe(true)
+
+    pitch.mode = 'scale'
+    pitch.useProjectKey = true
+    expect(getEffectiveNoteMask(2, 'dorian', pitch)).toEqual(buildScaleMask(2, 'dorian'))
+
+    pitch.useProjectKey = false
+    pitch.overrideKey = 7
+    pitch.overrideScale = 'minorPentatonic'
+    expect(getEffectiveNoteMask(0, 'major', pitch)).toEqual(buildScaleMask(7, 'minorPentatonic'))
+
+    pitch.mode = 'custom'
+    pitch.customNotes = new Array<boolean>(12).fill(false)
+    expect(getEffectiveNoteMask(0, 'major', pitch).every(Boolean)).toBe(true)
+  })
+
+  it('finds nearest allowed MIDI note with ±15c hysteresis', () => {
+    const cMajor = buildScaleMask(0, 'major') // C=60, D=62, E=64
+    // Without prevTarget: 60.4 -> C4 (60), 61.1 -> D4 (62)
+    expect(findNearestAllowedMidi(60.4, cMajor)).toBe(60)
+    expect(findNearestAllowedMidi(61.1, cMajor)).toBe(62)
+
+    // Midpoint between C4 (60) and D4 (62) is 61.0.
+    // With prevTarget=60 and 15c hysteresis:
+    // at 61.05: bestDist(62)=0.95, prevDist(60)=1.05 -> diff = 0.10 < 0.15 => stays on 60!
+    expect(findNearestAllowedMidi(61.05, cMajor, 60, 15)).toBe(60)
+    // at 61.20: bestDist(62)=0.80, prevDist(60)=1.20 -> diff = 0.40 > 0.15 => switches to 62!
+    expect(findNearestAllowedMidi(61.2, cMajor, 60, 15)).toBe(62)
+  })
+
+  it('evaluates isPitchProcessingActive and hashPitchSettings including added vibrato params', () => {
+    const base: EffectivePitchParams = {
+      enabled: true,
+      bypassed: false,
+      noteMask: buildScaleMask(0, 'major'),
+      strength: 0,
+      glideMs: 80,
+      vibratoPreserve: 0.7,
+      addVibratoDepthCents: 0,
+      addVibratoRateHz: 5.5,
+      addVibratoOnsetMs: 220,
+    }
+    expect(isPitchProcessingActive(base)).toBe(false)
+    expect(hashPitchSettings(base)).toBe('dry')
+
+    // Added vibrato alone activates pitch processing even when strength === 0
+    const vibOnly: EffectivePitchParams = { ...base, addVibratoDepthCents: 30 }
+    expect(isPitchProcessingActive(vibOnly)).toBe(true)
+    const h1 = hashPitchSettings(vibOnly)
+    expect(h1).not.toBe('dry')
+
+    // Changing any of the 3 added vibrato parameters produces a distinct cache hash
+    expect(hashPitchSettings({ ...vibOnly, addVibratoDepthCents: 35 })).not.toBe(h1)
+    expect(hashPitchSettings({ ...vibOnly, addVibratoRateHz: 6.0 })).not.toBe(h1)
+    expect(hashPitchSettings({ ...vibOnly, addVibratoOnsetMs: 180 })).not.toBe(h1)
+
+    // Bypassed or disabled returns 'dry'
+    expect(hashPitchSettings({ ...vibOnly, bypassed: true })).toBe('dry')
+    expect(hashPitchSettings({ ...vibOnly, enabled: false })).toBe('dry')
+  })
+
+  it('clamps out-of-range pitch params cleanly in getEffectivePitchParams', () => {
+    const pitch = createDefaultPitchSettings('vocal')
+    pitch.strength = 2.5
+    pitch.glideMs = 2
+    pitch.vibratoPreserve = -0.3
+    pitch.addVibratoDepthCents = 120
+    pitch.addVibratoRateHz = 12
+    pitch.addVibratoOnsetMs = 900
+
+    const eff = getEffectivePitchParams({ projectKey: 0, projectScale: 'major' }, { pitch })
+    expect(eff.strength).toBe(1)
+    expect(eff.glideMs).toBe(10)
+    expect(eff.vibratoPreserve).toBe(0)
+    expect(eff.addVibratoDepthCents).toBe(80)
+    expect(eff.addVibratoRateHz).toBe(7.5)
+    expect(eff.addVibratoOnsetMs).toBe(500)
+    expect(clamp(Number.NaN, 0, 10)).toBe(0)
+  })
+})
