@@ -18,7 +18,9 @@ import type {
   Clip,
   EffectivePitchParams,
   ExportWavOptions,
+  ExternalOpenRequest,
   MicDiagnosticsState,
+  OpenProjectResult,
   PitchContourOutput,
   Project,
   Track,
@@ -231,6 +233,8 @@ export class AudioEngine {
   private lastSyncedDirty = false
   private telemetryRafId: number | null = null
   private previewLeaseActive = false
+  private openOperationInFlight = false
+  private handledExternalRequestIds = new Set<string>()
 
   init(): void {
     if (this.initialized) return
@@ -359,6 +363,8 @@ export class AudioEngine {
 
     this.bufferPool.clearAll()
     this.pitchUpdateSubscribers.clear()
+    this.openOperationInFlight = false
+    this.handledExternalRequestIds.clear()
     this.initialized = false
   }
 
@@ -2662,26 +2668,9 @@ export class AudioEngine {
     }
   }
 
-  async openProject(): Promise<void> {
-    this.init()
+  private async openProjectFromTransfer(openRes: OpenProjectResult): Promise<void> {
     const api = window.intonApi
-    if (!api) {
-      useDawStore.getState().setActiveBanner({
-        type: 'warning',
-        message: 'Opening .inton projects requires the Inton desktop application.',
-      })
-      return
-    }
-
-    if (useDawStore.getState().isRecording || useDawStore.getState().isCountingIn) {
-      await this.stopRecording()
-    } else if (useDawStore.getState().isPlaying) {
-      this.stop()
-    }
-    this.telemetry.isScrubbing = false
-    this.scrubWasPlaying = false
-
-    const openRes = await api.openProject()
+    if (!api) return
     if (openRes.canceled) return
     if (openRes.error || !openRes.transferId || !openRes.projectJson) {
       useDawStore.getState().setActiveBanner({
@@ -2694,8 +2683,25 @@ export class AudioEngine {
     const transferId = openRes.transferId
     try {
       const parsed = JSON.parse(openRes.projectJson) as Project
+      if (!parsed || typeof parsed !== 'object') {
+        throw new Error('Invalid .inton project file: malformed JSON root.')
+      }
       if (parsed.schemaVersion !== PROJECT_SCHEMA_VERSION) {
         throw new Error(`Unsupported project version: ${String(parsed.schemaVersion)}`)
+      }
+      if (
+        !Array.isArray(parsed.tracks) ||
+        !parsed.tracks.every((t) => t !== null && typeof t === 'object' && Array.isArray(t.clips)) ||
+        parsed.assets === null ||
+        typeof parsed.assets !== 'object' ||
+        Array.isArray(parsed.assets)
+      ) {
+        throw new Error('Invalid .inton project file: corrupted tracks or assets metadata.')
+      }
+
+      const preState = useDawStore.getState()
+      if (preState.isRecording || preState.isCountingIn || preState.isExportModalOpen) {
+        throw new Error('Stop recording or close the export dialog before opening another project.')
       }
 
       const ctx = await this.ensureAudioContextCreated()
@@ -2738,6 +2744,24 @@ export class AudioEngine {
         loadedBuffers.set(assetId, buf)
       }
 
+      // Re-check busy state right before mutating store or bufferPool (recording/export could start during async reads)
+      const currentState = useDawStore.getState()
+      if (currentState.isRecording || currentState.isCountingIn || currentState.isExportModalOpen) {
+        throw new Error('Stop recording or close the export dialog before opening another project.')
+      }
+      if (currentState.isPlaying) {
+        this.stop()
+      }
+
+      if (openRes.projectName) {
+        parsed.name = openRes.projectName
+      }
+
+      const loaded = useDawStore.getState().loadProject(parsed, Object.keys(assetSizes))
+      if (!loaded) {
+        throw new Error('Stop recording before opening another project.')
+      }
+
       this.telemetry.isScrubbing = false
       this.scrubWasPlaying = false
       this.resetPitchRenderState()
@@ -2746,14 +2770,16 @@ export class AudioEngine {
         this.bufferPool.setDryBuffer(assetId, buf)
       }
 
-      if (openRes.projectName) {
-        parsed.name = openRes.projectName
-      }
-
-      useDawStore.getState().loadProject(parsed, Object.keys(assetSizes))
       this.telemetry.playheadSec = 0
       this.syncTracksWithStore()
       this.schedulePitchRendersForProject(true)
+
+      const commitRes = await api.commitProjectOpen({ transferId })
+      if (!commitRes.ok) {
+        // Prevent Cmd+S from silently overwriting the previously open project file
+        await api.resetActiveProject().catch(() => undefined)
+        throw new Error(commitRes.error ?? 'Failed to finalize opened project.')
+      }
     } catch (err) {
       useDawStore.getState().setActiveBanner({
         type: 'error',
@@ -2761,6 +2787,113 @@ export class AudioEngine {
       })
     } finally {
       await api.closeProjectTransfer({ transferId }).catch(() => undefined)
+    }
+  }
+
+  async openProject(): Promise<void> {
+    this.init()
+    const api = window.intonApi
+    if (!api) {
+      useDawStore.getState().setActiveBanner({
+        type: 'warning',
+        message: 'Opening .inton projects requires the Inton desktop application.',
+      })
+      return
+    }
+
+    if (this.openOperationInFlight) {
+      useDawStore.getState().setActiveBanner({
+        type: 'warning',
+        message: 'A project open operation is already in progress.',
+      })
+      return
+    }
+
+    this.openOperationInFlight = true
+    try {
+      if (useDawStore.getState().isRecording || useDawStore.getState().isCountingIn) {
+        await this.stopRecording()
+      } else if (useDawStore.getState().isPlaying) {
+        this.stop()
+      }
+      this.telemetry.isScrubbing = false
+      this.scrubWasPlaying = false
+
+      const openRes = await api.openProject()
+      await this.openProjectFromTransfer(openRes)
+    } finally {
+      this.openOperationInFlight = false
+    }
+  }
+
+  async handleExternalOpenRequest(req: ExternalOpenRequest): Promise<void> {
+    this.init()
+    const api = window.intonApi
+    if (!api) return
+
+    if (this.handledExternalRequestIds.has(req.requestId)) {
+      return
+    }
+
+    if (this.openOperationInFlight) {
+      await api.rejectExternalOpen({ requestId: req.requestId }).catch(() => undefined)
+      useDawStore.getState().setActiveBanner({
+        type: 'warning',
+        message: 'A project open operation is already in progress.',
+      })
+      return
+    }
+
+    this.handledExternalRequestIds.add(req.requestId)
+    if (this.handledExternalRequestIds.size > 64) {
+      const oldest = this.handledExternalRequestIds.values().next().value
+      if (oldest !== undefined) {
+        this.handledExternalRequestIds.delete(oldest)
+      }
+    }
+
+    const s = useDawStore.getState()
+    if (s.isRecording || s.isCountingIn || s.isExportModalOpen) {
+      await api.rejectExternalOpen({ requestId: req.requestId }).catch(() => undefined)
+      useDawStore.getState().setActiveBanner({
+        type: 'warning',
+        message: 'Stop recording or close the export dialog before opening another project.',
+      })
+      return
+    }
+
+    this.openOperationInFlight = true
+    try {
+      await api.setDirtyState(s.isDirty).catch(() => undefined)
+      const openRes = await api.acceptExternalOpen({ requestId: req.requestId })
+      if (openRes.canceled) return
+
+      const afterDialog = useDawStore.getState()
+      if (afterDialog.isRecording || afterDialog.isCountingIn || afterDialog.isExportModalOpen) {
+        if (openRes.transferId) {
+          await api.closeProjectTransfer({ transferId: openRes.transferId }).catch(() => undefined)
+        }
+        afterDialog.setActiveBanner({
+          type: 'warning',
+          message: 'Stop recording or close the export dialog before opening another project.',
+        })
+        return
+      }
+
+      if (afterDialog.isPlaying) {
+        this.stop()
+      }
+      this.telemetry.isScrubbing = false
+      this.scrubWasPlaying = false
+
+      await this.openProjectFromTransfer(openRes)
+    } catch (err) {
+      useDawStore.getState().setActiveBanner({
+        type: 'error',
+        message: err instanceof Error ? err.message : 'Failed to open project file.',
+      })
+    } finally {
+      this.openOperationInFlight = false
     }
   }
 

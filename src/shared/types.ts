@@ -260,6 +260,20 @@ export type MenuAction =
   | 'undo'
   | 'redo'
 
+export interface ExternalOpenRequest {
+  requestId: string
+  filename: string
+}
+
+export interface OpenProjectResult {
+  canceled: boolean
+  transferId?: string
+  projectJson?: string
+  projectName?: string
+  assetSizes?: Record<string, number>
+  error?: string
+}
+
 export interface IntonApi {
   readonly platform: string
   readonly isDev: boolean
@@ -288,14 +302,11 @@ export interface IntonApi {
   commitProjectSave(req: {
     transferId: string
   }): Promise<{ ok: boolean; savedName?: string; persistedAssetIds?: string[]; error?: string }>
-  openProject(): Promise<{
-    canceled: boolean
-    transferId?: string
-    projectJson?: string
-    projectName?: string
-    assetSizes?: Record<string, number>
-    error?: string
-  }>
+  openProject(): Promise<OpenProjectResult>
+  commitProjectOpen(req: { transferId: string }): Promise<{ ok: boolean; error?: string }>
+  consumePendingOpenFile(): Promise<ExternalOpenRequest | null>
+  acceptExternalOpen(req: { requestId: string }): Promise<OpenProjectResult>
+  rejectExternalOpen(req: { requestId: string }): Promise<void>
   readProjectAssetChunk(req: {
     transferId: string
     assetId: string
@@ -313,6 +324,7 @@ export interface IntonApi {
   setDirtyState(dirty: boolean): Promise<void>
   onMenuAction(cb: (action: MenuAction) => void): () => void
   onPowerEvent(cb: (event: 'suspend' | 'resume') => void): () => void
+  onExternalOpenRequest(cb: (req: ExternalOpenRequest) => void): () => void
 }
 
 declare global {

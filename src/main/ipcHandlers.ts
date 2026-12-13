@@ -13,26 +13,57 @@ export interface IpcHandlerOptions {
   isDev: boolean
   devOrigin: string | null
   projectIO: ProjectIOService
+  getIsDirty: () => boolean
   onDirtyChange: (dirty: boolean) => void
+  onActiveProjectPathChange: (filePath: string | null) => void
+  onRendererReadyForExternalOpen: () => void
 }
 
-const IPC_CHANNELS = [
-  'inton:getMicPermissionStatus',
-  'inton:requestMicPermission',
-  'inton:openMicPrivacySettings',
-  'inton:relaunchApp',
-  'inton:resetActiveProject',
-  'inton:openAudioFileDialog',
-  'inton:beginSaveProject',
-  'inton:writeProjectAssetChunk',
-  'inton:commitProjectSave',
-  'inton:openProject',
-  'inton:readProjectAssetChunk',
-  'inton:closeProjectTransfer',
-  'inton:beginExportWav',
-  'inton:writeExportWavChunk',
-  'inton:commitExportWav',
-  'inton:setDirtyState',
+export const IPC_CHANNELS = {
+  getMicPermissionStatus: 'inton:getMicPermissionStatus',
+  requestMicPermission: 'inton:requestMicPermission',
+  openMicPrivacySettings: 'inton:openMicPrivacySettings',
+  relaunchApp: 'inton:relaunchApp',
+  resetActiveProject: 'inton:resetActiveProject',
+  openAudioFileDialog: 'inton:openAudioFileDialog',
+  beginSaveProject: 'inton:beginSaveProject',
+  writeProjectAssetChunk: 'inton:writeProjectAssetChunk',
+  commitProjectSave: 'inton:commitProjectSave',
+  openProject: 'inton:openProject',
+  commitProjectOpen: 'inton:commitProjectOpen',
+  consumePendingOpenFile: 'inton:consumePendingOpenFile',
+  acceptExternalOpen: 'inton:acceptExternalOpen',
+  rejectExternalOpen: 'inton:rejectExternalOpen',
+  readProjectAssetChunk: 'inton:readProjectAssetChunk',
+  closeProjectTransfer: 'inton:closeProjectTransfer',
+  beginExportWav: 'inton:beginExportWav',
+  writeExportWavChunk: 'inton:writeExportWavChunk',
+  commitExportWav: 'inton:commitExportWav',
+  setDirtyState: 'inton:setDirtyState',
+  externalOpenRequest: 'inton:externalOpenRequest',
+} as const
+
+const INVOKE_CHANNELS = [
+  IPC_CHANNELS.getMicPermissionStatus,
+  IPC_CHANNELS.requestMicPermission,
+  IPC_CHANNELS.openMicPrivacySettings,
+  IPC_CHANNELS.relaunchApp,
+  IPC_CHANNELS.resetActiveProject,
+  IPC_CHANNELS.openAudioFileDialog,
+  IPC_CHANNELS.beginSaveProject,
+  IPC_CHANNELS.writeProjectAssetChunk,
+  IPC_CHANNELS.commitProjectSave,
+  IPC_CHANNELS.openProject,
+  IPC_CHANNELS.commitProjectOpen,
+  IPC_CHANNELS.consumePendingOpenFile,
+  IPC_CHANNELS.acceptExternalOpen,
+  IPC_CHANNELS.rejectExternalOpen,
+  IPC_CHANNELS.readProjectAssetChunk,
+  IPC_CHANNELS.closeProjectTransfer,
+  IPC_CHANNELS.beginExportWav,
+  IPC_CHANNELS.writeExportWavChunk,
+  IPC_CHANNELS.commitExportWav,
+  IPC_CHANNELS.setDirtyState,
 ] as const
 
 const MAX_PROJECT_JSON_CHARS = 16 * 1024 * 1024 // 16M chars
@@ -101,7 +132,16 @@ function assertStringArray(value: unknown, field: string, maxItems: number): str
 }
 
 export function registerIpcHandlers(options: IpcHandlerOptions): void {
-  const { getMainWindow, isDev, devOrigin, projectIO, onDirtyChange } = options
+  const {
+    getMainWindow,
+    isDev,
+    devOrigin,
+    projectIO,
+    getIsDirty,
+    onDirtyChange,
+    onActiveProjectPathChange,
+    onRendererReadyForExternalOpen,
+  } = options
 
   function assertTrustedSender(event: IpcMainInvokeEvent): BrowserWindow {
     const win = getMainWindow()
@@ -119,43 +159,44 @@ export function registerIpcHandlers(options: IpcHandlerOptions): void {
     return win
   }
 
-  for (const channel of IPC_CHANNELS) {
+  for (const channel of INVOKE_CHANNELS) {
     ipcMain.removeHandler(channel)
   }
 
-  ipcMain.handle('inton:getMicPermissionStatus', (event) => {
+  ipcMain.handle(IPC_CHANNELS.getMicPermissionStatus, (event) => {
     assertTrustedSender(event)
     return getMicPermissionStatus()
   })
 
-  ipcMain.handle('inton:requestMicPermission', async (event) => {
+  ipcMain.handle(IPC_CHANNELS.requestMicPermission, async (event) => {
     assertTrustedSender(event)
     return requestMicPermission()
   })
 
-  ipcMain.handle('inton:openMicPrivacySettings', async (event) => {
+  ipcMain.handle(IPC_CHANNELS.openMicPrivacySettings, async (event) => {
     assertTrustedSender(event)
     await openMicPrivacySettings()
   })
 
-  ipcMain.handle('inton:relaunchApp', async (event) => {
+  ipcMain.handle(IPC_CHANNELS.relaunchApp, async (event) => {
     assertTrustedSender(event)
     await projectIO.cleanupAllTransfers()
     app.relaunch()
     app.exit(0)
   })
 
-  ipcMain.handle('inton:resetActiveProject', (event) => {
+  ipcMain.handle(IPC_CHANNELS.resetActiveProject, (event) => {
     assertTrustedSender(event)
     projectIO.resetActiveProject()
+    onActiveProjectPathChange(null)
   })
 
-  ipcMain.handle('inton:openAudioFileDialog', async (event) => {
+  ipcMain.handle(IPC_CHANNELS.openAudioFileDialog, async (event) => {
     const win = assertTrustedSender(event)
     return projectIO.openAudioFileDialog(win)
   })
 
-  ipcMain.handle('inton:beginSaveProject', async (event, rawReq: unknown) => {
+  ipcMain.handle(IPC_CHANNELS.beginSaveProject, async (event, rawReq: unknown) => {
     const win = assertTrustedSender(event)
     const obj = assertRecord(rawReq, 'beginSaveProject')
     const req = {
@@ -171,7 +212,7 @@ export function registerIpcHandlers(options: IpcHandlerOptions): void {
     return projectIO.beginSaveProject(win, req)
   })
 
-  ipcMain.handle('inton:writeProjectAssetChunk', async (event, rawReq: unknown) => {
+  ipcMain.handle(IPC_CHANNELS.writeProjectAssetChunk, async (event, rawReq: unknown) => {
     assertTrustedSender(event)
     const obj = assertRecord(rawReq, 'writeProjectAssetChunk')
     const req = {
@@ -182,21 +223,58 @@ export function registerIpcHandlers(options: IpcHandlerOptions): void {
     return projectIO.writeProjectAssetChunk(req)
   })
 
-  ipcMain.handle('inton:commitProjectSave', async (event, rawReq: unknown) => {
+  ipcMain.handle(IPC_CHANNELS.commitProjectSave, async (event, rawReq: unknown) => {
     assertTrustedSender(event)
     const obj = assertRecord(rawReq, 'commitProjectSave')
     const req = {
       transferId: assertNonEmptyString(obj.transferId, 'transferId', MAX_TRANSFER_ID_LEN),
     }
-    return projectIO.commitProjectSave(req)
+    const res = await projectIO.commitProjectSave(req)
+    if (res.ok) {
+      onActiveProjectPathChange(projectIO.getActiveProjectPath())
+    }
+    return res
   })
 
-  ipcMain.handle('inton:openProject', async (event) => {
+  ipcMain.handle(IPC_CHANNELS.openProject, async (event) => {
     const win = assertTrustedSender(event)
     return projectIO.openProject(win)
   })
 
-  ipcMain.handle('inton:readProjectAssetChunk', async (event, rawReq: unknown) => {
+  ipcMain.handle(IPC_CHANNELS.commitProjectOpen, (event, rawReq: unknown) => {
+    assertTrustedSender(event)
+    const obj = assertRecord(rawReq, 'commitProjectOpen')
+    const req = {
+      transferId: assertNonEmptyString(obj.transferId, 'transferId', MAX_TRANSFER_ID_LEN),
+    }
+    const res = projectIO.commitProjectOpen(req)
+    if (res.ok) {
+      onActiveProjectPathChange(projectIO.getActiveProjectPath())
+    }
+    return res
+  })
+
+  ipcMain.handle(IPC_CHANNELS.consumePendingOpenFile, (event) => {
+    assertTrustedSender(event)
+    onRendererReadyForExternalOpen()
+    return projectIO.consumePendingExternalOpen()
+  })
+
+  ipcMain.handle(IPC_CHANNELS.acceptExternalOpen, async (event, rawReq: unknown) => {
+    const win = assertTrustedSender(event)
+    const obj = assertRecord(rawReq, 'acceptExternalOpen')
+    const requestId = assertNonEmptyString(obj.requestId, 'requestId', MAX_TRANSFER_ID_LEN)
+    return projectIO.acceptExternalOpen(win, requestId, getIsDirty())
+  })
+
+  ipcMain.handle(IPC_CHANNELS.rejectExternalOpen, (event, rawReq: unknown) => {
+    assertTrustedSender(event)
+    const obj = assertRecord(rawReq, 'rejectExternalOpen')
+    const requestId = assertNonEmptyString(obj.requestId, 'requestId', MAX_TRANSFER_ID_LEN)
+    projectIO.rejectExternalOpen(requestId)
+  })
+
+  ipcMain.handle(IPC_CHANNELS.readProjectAssetChunk, async (event, rawReq: unknown) => {
     assertTrustedSender(event)
     const obj = assertRecord(rawReq, 'readProjectAssetChunk')
     const offset = assertFiniteNumber(obj.offset, 'offset')
@@ -213,7 +291,7 @@ export function registerIpcHandlers(options: IpcHandlerOptions): void {
     return projectIO.readProjectAssetChunk(req)
   })
 
-  ipcMain.handle('inton:closeProjectTransfer', async (event, rawReq: unknown) => {
+  ipcMain.handle(IPC_CHANNELS.closeProjectTransfer, async (event, rawReq: unknown) => {
     assertTrustedSender(event)
     const obj = assertRecord(rawReq, 'closeProjectTransfer')
     const req = {
@@ -222,7 +300,7 @@ export function registerIpcHandlers(options: IpcHandlerOptions): void {
     await projectIO.closeProjectTransfer(req)
   })
 
-  ipcMain.handle('inton:beginExportWav', async (event, rawReq: unknown) => {
+  ipcMain.handle(IPC_CHANNELS.beginExportWav, async (event, rawReq: unknown) => {
     const win = assertTrustedSender(event)
     const obj = assertRecord(rawReq, 'beginExportWav')
     const req = {
@@ -231,7 +309,7 @@ export function registerIpcHandlers(options: IpcHandlerOptions): void {
     return projectIO.beginExportWav(win, req)
   })
 
-  ipcMain.handle('inton:writeExportWavChunk', async (event, rawReq: unknown) => {
+  ipcMain.handle(IPC_CHANNELS.writeExportWavChunk, async (event, rawReq: unknown) => {
     assertTrustedSender(event)
     const obj = assertRecord(rawReq, 'writeExportWavChunk')
     const req = {
@@ -241,7 +319,7 @@ export function registerIpcHandlers(options: IpcHandlerOptions): void {
     return projectIO.writeExportWavChunk(req)
   })
 
-  ipcMain.handle('inton:commitExportWav', async (event, rawReq: unknown) => {
+  ipcMain.handle(IPC_CHANNELS.commitExportWav, async (event, rawReq: unknown) => {
     assertTrustedSender(event)
     const obj = assertRecord(rawReq, 'commitExportWav')
     const req = {
@@ -250,7 +328,7 @@ export function registerIpcHandlers(options: IpcHandlerOptions): void {
     return projectIO.commitExportWav(req)
   })
 
-  ipcMain.handle('inton:setDirtyState', (event, dirty: unknown) => {
+  ipcMain.handle(IPC_CHANNELS.setDirtyState, (event, dirty: unknown) => {
     assertTrustedSender(event)
     onDirtyChange(assertBoolean(dirty, 'dirty'))
   })
