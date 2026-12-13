@@ -1,0 +1,44 @@
+appId: com.inton.daw
+productName: Inton
+copyright: Copyright © 2026 Inton Studio
+directories:
+  output: dist
+  buildResources: build
+files:
+  - out/**/*
+  - package.json
+asar: true
+afterPack: scripts/adhoc-sign.mjs
+mac:
+  category: public.app-category.music
+  # Local ad-hoc signing is executed inside-out in afterPack (`scripts/adhoc-sign.mjs`)
+  # because electron-builder skips afterSign when identity is null and enabling
+  # hardenedRuntime without a Developer ID breaks local helper TCC entitlements.
+  identity: null
+  hardenedRuntime: false
+  gatekeeperAssess: false
+  target:
+    - target: dmg
+      arch:
+        - arm64
+        - x64
+    - target: dir
+      arch:
+        - arm64
+        - x64
+  extendInfo:
+    NSMicrophoneUsageDescription: Inton needs access to your microphone to record vocal tracks.
+    CFBundleDocumentTypes:
+      - CFBundleTypeName: Inton Project
+        CFBundleTypeExtensions:
+          - inton
+        CFBundleTypeRole: Editor
+dmg:
+  title: Inton
+  contents:
+    - x: 130
+      y: 220
+    - x: 410
+      y: 220
+      type: link
+      path: /Applications

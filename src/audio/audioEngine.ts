@@ -1,0 +1,2388 @@
+import { generateDemoSession } from '../dsp/demoVocalSynth'
+import { generateRoomIR } from '../dsp/impulseResponse'
+import {
+  getEffectivePitchParams,
+  hashPitchSettings,
+  isPitchProcessingActive,
+  midiToNoteName,
+} from '../shared/musicTheory'
+import {
+  MIN_CLIP_DURATION_SEC,
+  PROJECT_SCHEMA_VERSION,
+} from '../shared/types'
+import type {
+  AssetMeta,
+  AudioInputConfig,
+  Clip,
+  EffectivePitchParams,
+  ExportWavOptions,
+  MicDiagnosticsState,
+  PitchContourOutput,
+  Project,
+  Track,
+} from '../shared/types'
+import { decodeWav, encodeWav } from '../shared/wavCodec'
+import {
+  createTrack,
+  generateId,
+  getReferencedAssetIds,
+  isTrackAudible,
+  useDawStore,
+} from '../store/dawStore'
+import { AudioBufferPool } from './audioBufferPool'
+import { MetronomeScheduler } from './metronome'
+import { MicInputManager } from './micInputManager'
+import { exportProjectToWav } from './offlineExport'
+import type { PitchWorkerRequest, PitchWorkerResponse } from './pitchWorker'
+import { buildMasterGraph, buildTrackStripGraph } from './trackStrip'
+import type { MasterGraph, TrackStripGraph } from './trackStrip'
+
+export interface AudioTelemetry {
+  playheadSec: number
+  trackPeaks: Map<string, number>
+  trackGainReductionDb: Map<string, number>
+  masterPeakL: number
+  masterPeakR: number
+  inputChannelPeaks: number[]
+  liveCentsDeviation: number | null
+  liveDetectedNote: string
+  liveRecordingPeaks: number[]
+  liveRecordingStartSec: number
+  liveRecordingDurationSec: number
+  liveRecordingTrackId: string | null
+  isAudioActive: boolean
+}
+
+export interface LatencyCompensationResult {
+  timelineStart: number
+  trimStart: number
+}
+
+/**
+ * Pure recording latency compensation helper exported for testing.
+ * When `recordStartSongTime - totalLatencySec < 0` (e.g. recording from `t = 0`),
+ * clamps `timelineStart = 0` and trims the latency head via `trimStart = totalLatencySec - recordStartSongTime`.
+ */
+export function computeLatencyCompensation(
+  recordStartSongTime: number,
+  totalLatencySec: number,
+): LatencyCompensationResult {
+  const safeStart = Math.max(0, Number.isFinite(recordStartSongTime) ? recordStartSongTime : 0)
+  const safeLatency = Number.isFinite(totalLatencySec) ? totalLatencySec : 0
+  const compensated = safeStart - safeLatency
+  if (compensated < 0) {
+    return {
+      timelineStart: 0,
+      trimStart: -compensated,
+    }
+  }
+  return {
+    timelineStart: compensated,
+    trimStart: 0,
+  }
+}
+
+interface ActivePlaybackSource {
+  trackId: string
+  clipId: string
+  assetId: string
+  clip: Clip
+  src: AudioBufferSourceNode
+  gain: GainNode
+}
+
+type RecorderWorkletEvent =
+  | { type: 'peaks'; channelCount: number; channelPeaks: number[] }
+  | { type: 'chunk'; samples: Float32Array; peak: number }
+  | { type: 'stopped' }
+
+const PLAYBACK_LOOKAHEAD_SEC = 0.04
+const EDGE_MICRO_FADE_SEC = 0.005
+const HOTSWAP_CROSSFADE_SEC = 0.015
+const IPC_CHUNK_BYTES = 4 * 1024 * 1024 // 4 MB
+const PITCH_DEBOUNCE_MS = 50
+const CONTEXT_WATCHDOG_MS = 150
+const CONTEXT_WATCHDOG_POLL_MS = 25
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+function concatFloat32Chunks(chunks: Float32Array[], totalLength: number): Float32Array {
+  const merged = new Float32Array(totalLength)
+  let offset = 0
+  for (const chunk of chunks) {
+    merged.set(chunk, offset)
+    offset += chunk.length
+  }
+  return merged
+}
+
+function findNearestFrameIndex(frameCentersSec: Float32Array, timeSec: number): number {
+  const len = frameCentersSec.length
+  if (len === 0) return -1
+  let lo = 0
+  let hi = len - 1
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1
+    if (frameCentersSec[mid] < timeSec) {
+      lo = mid + 1
+    } else {
+      hi = mid
+    }
+  }
+  if (lo > 0 && Math.abs(frameCentersSec[lo - 1] - timeSec) < Math.abs(frameCentersSec[lo] - timeSec)) {
+    return lo - 1
+  }
+  return lo
+}
+
+export class AudioEngine {
+  readonly telemetry: AudioTelemetry = {
+    playheadSec: 0,
+    trackPeaks: new Map<string, number>(),
+    trackGainReductionDb: new Map<string, number>(),
+    masterPeakL: 0,
+    masterPeakR: 0,
+    inputChannelPeaks: [0, 0],
+    liveCentsDeviation: null,
+    liveDetectedNote: '--',
+    liveRecordingPeaks: [],
+    liveRecordingStartSec: 0,
+    liveRecordingDurationSec: 0,
+    liveRecordingTrackId: null,
+    isAudioActive: false,
+  }
+
+  private readonly bufferPool = new AudioBufferPool()
+  private readonly micManager = new MicInputManager()
+  private readonly metronome = new MetronomeScheduler()
+
+  private initialized = false
+  private ctx: AudioContext | null = null
+  private workletLoadedCtx: AudioContext | null = null
+  private masterGraph: MasterGraph | null = null
+  private sharedRoomIR: AudioBuffer | null = null
+  private trackStrips = new Map<string, TrackStripGraph>()
+
+  // Mic capture Web Audio nodes
+  private micSourceNode: MediaStreamAudioSourceNode | null = null
+  private recorderWorkletNode: AudioWorkletNode | null = null
+  private silentSinkGain: GainNode | null = null
+  private connectedMicStream: MediaStream | null = null
+
+  // Playback state
+  private activeSources = new Set<ActivePlaybackSource>()
+  private originSongSec = 0
+  private originAudioTime = 0
+  private lastMetronomeKey = ''
+  private transportGen = 0
+  private contextInitPromise: Promise<AudioContext> | null = null
+
+  // Recording state
+  private isStartingRecord = false
+  private isStoppingRecord = false
+  private recordedChunks: Float32Array[] = []
+  private recordedSampleCount = 0
+  private recordingTrackId: string | null = null
+  private recordStartSongSec = 0
+  private recordStartAudioTime = 0
+  private stopFlushResolver: (() => void) | null = null
+
+  // Pitch Worker state
+  private pitchWorker: Worker | null = null
+  private workerRespawnCount = 0
+  private nextJobId = 1
+  private trackRevisions = new Map<string, number>()
+  private trackDebounceTimers = new Map<string, ReturnType<typeof setTimeout>>()
+  private renderingKeys = new Map<string, number>() // `${trackId}:${assetId}` -> revision
+  private lastSubmittedHash = new Map<string, string>() // `${trackId}:${assetId}` -> pitchHash
+  private lastCompletedHash = new Map<string, string>() // `${trackId}:${assetId}` -> pitchHash
+  private pendingJobs = new Map<number, { trackId: string; assetId: string; revision: number; resolve: () => void }>()
+  private inFlightKeyJobs = new Map<string, number>() // `${trackId}:${assetId}` -> jobId
+  private queuedRenderKeys = new Set<string>() // `${trackId}:${assetId}` pending coalesced dispatch
+  private analyzedWorkerAssets = new Set<string>() // `${assetId}:${Math.round(sampleRate)}`
+  private pitchUpdateSubscribers = new Set<() => void>()
+
+  // Store & lifecycle subscriptions
+  private unsubscribeStore: (() => void) | null = null
+  private unsubscribePower: (() => void) | null = null
+  private lastSyncedDirty = false
+  private telemetryRafId: number | null = null
+  private previewLeaseActive = false
+
+  init(): void {
+    if (this.initialized) return
+    this.initialized = true
+
+    this.initPitchWorker()
+
+    this.bufferPool.setEvictCallback((assetIds) => {
+      for (const assetId of assetIds) {
+        const prefix = `${assetId}:`
+        for (const cachedKey of this.analyzedWorkerAssets) {
+          if (cachedKey.startsWith(prefix)) {
+            this.analyzedWorkerAssets.delete(cachedKey)
+          }
+        }
+      }
+      if (this.pitchWorker && assetIds.length > 0) {
+        const req: PitchWorkerRequest = { type: 'evict', assetIds }
+        this.pitchWorker.postMessage(req)
+      }
+    })
+
+    this.micManager.setOnTrackEnded(() => {
+      if (useDawStore.getState().isRecording || useDawStore.getState().isCountingIn) {
+        void this.stopRecording()
+      } else {
+        this.disconnectMicNodes()
+      }
+    })
+
+    this.micManager.setOnDevicesChanged(() => {
+      if (this.ctx) {
+        void this.verifyContextHealth()
+      }
+    })
+
+    this.micManager.setOnStreamReplaced((stream) => {
+      if (stream && this.ctx) {
+        this.attachMicStreamToGraph(stream)
+      } else {
+        this.disconnectMicNodes()
+      }
+    })
+
+    // Sync store latencyOffsetMs from persisted mic config if non-zero
+    const persistedCfg = this.micManager.getConfig()
+    if (persistedCfg.latencyOffsetMs !== 0 && useDawStore.getState().project.latencyOffsetMs === 0) {
+      useDawStore.setState((s) => ({
+        project: { ...s.project, latencyOffsetMs: persistedCfg.latencyOffsetMs },
+      }))
+    }
+
+    this.unsubscribeStore = useDawStore.subscribe((state, prevState) => {
+      if (state.isDirty !== this.lastSyncedDirty) {
+        this.lastSyncedDirty = state.isDirty
+        void window.intonApi?.setDirtyState(state.isDirty)
+      }
+
+      if (state.project !== prevState.project) {
+        this.syncTracksWithStore()
+        this.reconcilePlayingClipsWithStore(prevState.project, state.project)
+        this.syncMetronomeWithStore()
+        this.schedulePitchRendersForProject()
+      }
+
+      if (
+        state.project !== prevState.project ||
+        state.past !== prevState.past ||
+        state.future !== prevState.future ||
+        state.activeTransactionSnapshot !== prevState.activeTransactionSnapshot
+      ) {
+        const referenced = getReferencedAssetIds(state)
+        this.bufferPool.garbageCollect(referenced)
+      }
+    })
+
+    if (typeof window !== 'undefined' && window.intonApi?.onPowerEvent) {
+      this.unsubscribePower = window.intonApi.onPowerEvent((event) => {
+        if (event === 'resume' && this.ctx) {
+          void this.verifyContextHealth()
+        }
+      })
+    }
+
+    void this.micManager.refreshDevices()
+  }
+
+  dispose(): void {
+    this.transportGen++
+    this.contextInitPromise = null
+    this.stopTelemetryPump()
+    this.stopAllSources()
+    this.metronome.stopAll()
+
+    for (const timer of this.trackDebounceTimers.values()) {
+      clearTimeout(timer)
+    }
+    this.trackDebounceTimers.clear()
+
+    for (const pending of this.pendingJobs.values()) {
+      pending.resolve()
+    }
+    this.pendingJobs.clear()
+    this.inFlightKeyJobs.clear()
+    this.queuedRenderKeys.clear()
+    this.analyzedWorkerAssets.clear()
+    this.renderingKeys.clear()
+
+    this.unsubscribeStore?.()
+    this.unsubscribeStore = null
+    this.unsubscribePower?.()
+    this.unsubscribePower = null
+
+    this.disconnectMicNodes()
+    this.micManager.dispose()
+    this.teardownAudioGraph()
+
+    if (this.pitchWorker) {
+      this.pitchWorker.terminate()
+      this.pitchWorker = null
+    }
+
+    this.bufferPool.clearAll()
+    this.pitchUpdateSubscribers.clear()
+    this.initialized = false
+  }
+
+  private initPitchWorker(): void {
+    if (typeof Worker === 'undefined') return
+    try {
+      const worker = new Worker(new URL('./pitchWorker.ts', import.meta.url), {
+        type: 'module',
+      })
+      this.pitchWorker = worker
+      worker.onmessage = (event: MessageEvent<PitchWorkerResponse>) => {
+        if (this.pitchWorker !== worker) return
+        this.handleWorkerMessage(event.data)
+      }
+      worker.onerror = (err) => {
+        console.error('[Inton] pitchWorker error:', err.message)
+        // Fail-fast: drain all pendingJobs so WAV export never hangs 60s
+        for (const pending of this.pendingJobs.values()) {
+          pending.resolve()
+        }
+        this.pendingJobs.clear()
+        this.inFlightKeyJobs.clear()
+        this.queuedRenderKeys.clear()
+        this.renderingKeys.clear()
+        this.analyzedWorkerAssets.clear()
+        this.notifyPitchUpdateSubscribers()
+
+        if (this.pitchWorker === worker) {
+          worker.terminate()
+          this.pitchWorker = null
+          if (this.initialized && this.workerRespawnCount < 3) {
+            this.workerRespawnCount++
+            this.initPitchWorker()
+          }
+        }
+      }
+    } catch (err) {
+      console.error('[Inton] Failed to initialize pitchWorker:', err)
+    }
+  }
+
+  private teardownAudioGraph(): void {
+    for (const strip of this.trackStrips.values()) {
+      strip.disconnect()
+    }
+    this.trackStrips.clear()
+    this.masterGraph?.disconnect()
+    this.masterGraph = null
+    this.sharedRoomIR = null
+    this.workletLoadedCtx = null
+
+    if (this.ctx) {
+      const oldCtx = this.ctx
+      this.ctx = null
+      void oldCtx.close().catch(() => undefined)
+    }
+  }
+
+  private createRoomIrBuffer(ctx: AudioContext): AudioBuffer {
+    const [irL, irR] = generateRoomIR(ctx.sampleRate)
+    const buf = ctx.createBuffer(2, irL.length, ctx.sampleRate)
+    buf.getChannelData(0).set(irL)
+    buf.getChannelData(1).set(irR)
+    return buf
+  }
+
+  private createAudioContextGraph(): AudioContext {
+    const ctx = new AudioContext({ latencyHint: 'interactive' })
+    this.ctx = ctx
+    this.sharedRoomIR = this.createRoomIrBuffer(ctx)
+    this.masterGraph = buildMasterGraph(ctx, true)
+    this.syncTracksWithStore()
+    this.micManager.updateAudioContextStats(ctx.sampleRate, ctx.outputLatency ?? 0)
+    return ctx
+  }
+
+  private async ensureAudioContextCreated(): Promise<AudioContext> {
+    if (!this.ctx || this.ctx.state === 'closed') {
+      return this.createAudioContextGraph()
+    }
+    return this.ctx
+  }
+
+  /**
+   * 150ms `AudioContext.currentTime` advance watchdog serialized through `contextInitPromise`
+   * so concurrent calls never race or leak parallel AudioContexts.
+   */
+  private async ensureRunningContext(): Promise<AudioContext> {
+    if (this.contextInitPromise) {
+      return this.contextInitPromise
+    }
+
+    const initRun = (async (): Promise<AudioContext> => {
+      let ctx = await this.ensureAudioContextCreated()
+      if (ctx.state === 'suspended') {
+        await ctx.resume()
+      }
+
+      const healthy = await this.checkCurrentTimeAdvances(ctx)
+      if (!healthy) {
+        ctx = await this.rebuildAudioContextInternal()
+      }
+
+      this.micManager.updateAudioContextStats(ctx.sampleRate, ctx.outputLatency ?? 0)
+      return ctx
+    })().finally(() => {
+      if (this.contextInitPromise === initRun) {
+        this.contextInitPromise = null
+      }
+    })
+
+    this.contextInitPromise = initRun
+    return initRun
+  }
+
+  private async checkCurrentTimeAdvances(ctx: AudioContext): Promise<boolean> {
+    if (ctx.state !== 'running') return false
+    const t0 = ctx.currentTime
+    const deadline = performance.now() + CONTEXT_WATCHDOG_MS
+    while (performance.now() < deadline) {
+      await sleep(CONTEXT_WATCHDOG_POLL_MS)
+      if (String(ctx.state) === 'closed') return false
+      if (ctx.currentTime > t0) return true
+    }
+    return ctx.currentTime > t0
+  }
+
+  private async verifyContextHealth(): Promise<void> {
+    if (this.contextInitPromise) return
+    if (!this.ctx || this.ctx.state !== 'running') return
+    const healthy = await this.checkCurrentTimeAdvances(this.ctx)
+    if (!healthy && !this.contextInitPromise) {
+      await this.rebuildAudioContext()
+    }
+  }
+
+  private async rebuildAudioContext(): Promise<AudioContext> {
+    if (this.contextInitPromise) {
+      return this.contextInitPromise
+    }
+    const rebuildRun = this.rebuildAudioContextInternal().finally(() => {
+      if (this.contextInitPromise === rebuildRun) {
+        this.contextInitPromise = null
+      }
+    })
+    this.contextInitPromise = rebuildRun
+    return rebuildRun
+  }
+
+  private async rebuildAudioContextInternal(): Promise<AudioContext> {
+    const stateBefore = useDawStore.getState()
+    const wasPlaying = stateBefore.isPlaying && !stateBefore.isRecording && !stateBefore.isCountingIn
+    const resumeSongSec = this.telemetry.playheadSec
+
+    this.stopAllSources()
+    this.metronome.stopAll()
+    this.disconnectMicNodes()
+    this.teardownAudioGraph()
+
+    const ctx = this.createAudioContextGraph()
+    if (ctx.state === 'suspended') {
+      await ctx.resume()
+    }
+    await this.ensureRecorderWorkletLoaded(ctx)
+
+    const stream = this.micManager.getActiveStream()
+    if (stream) {
+      this.attachMicStreamToGraph(stream)
+    }
+
+    const stateAfter = useDawStore.getState()
+    if (wasPlaying && stateAfter.isPlaying && !stateAfter.isRecording && !stateAfter.isCountingIn) {
+      this.originSongSec = resumeSongSec
+      this.originAudioTime = ctx.currentTime + PLAYBACK_LOOKAHEAD_SEC
+      this.scheduleAllClips(this.originSongSec, this.originAudioTime)
+      this.syncMetronomeWithStore(true)
+    }
+
+    return ctx
+  }
+
+  private async ensureRecorderWorkletLoaded(ctx: AudioContext): Promise<void> {
+    if (this.workletLoadedCtx === ctx) return
+    if (!ctx.audioWorklet) {
+      throw new Error('AudioWorklet is unavailable in this browser context.')
+    }
+    await ctx.audioWorklet.addModule('/worklets/recorderWorklet.js')
+    this.workletLoadedCtx = ctx
+  }
+
+  syncTracksWithStore(): void {
+    if (!this.ctx || !this.masterGraph) return
+    const { project } = useDawStore.getState()
+    const validIds = new Set<string>()
+
+    for (const track of project.tracks) {
+      validIds.add(track.id)
+      const audible = isTrackAudible(project.tracks, track)
+      let strip = this.trackStrips.get(track.id)
+      if (!strip) {
+        strip = buildTrackStripGraph(
+          this.ctx,
+          {
+            volume: track.volume,
+            pan: track.pan,
+            audible,
+            tone: track.tone,
+          },
+          this.sharedRoomIR,
+          true,
+        )
+        strip.output.connect(this.masterGraph.input)
+        this.trackStrips.set(track.id, strip)
+      } else {
+        strip.updateTone(track.tone, false)
+        strip.updateMix(track.volume, track.pan, audible, false)
+      }
+    }
+
+    for (const [trackId, strip] of this.trackStrips.entries()) {
+      if (!validIds.has(trackId)) {
+        strip.disconnect()
+        this.trackStrips.delete(trackId)
+        this.telemetry.trackPeaks.delete(trackId)
+        this.telemetry.trackGainReductionDb.delete(trackId)
+        this.bufferPool.deleteTrackContours(trackId)
+      }
+    }
+  }
+
+  private syncMetronomeWithStore(forceRestart = false): void {
+    const state = useDawStore.getState()
+    if (!state.isPlaying || !this.ctx) {
+      this.metronome.stopAll()
+      this.lastMetronomeKey = ''
+      return
+    }
+    if (!state.project.metronomeEnabled) {
+      // Stop only the recurring loop; NEVER kill in-flight count-in clicks!
+      this.metronome.stopLoop()
+      this.lastMetronomeKey = ''
+      return
+    }
+
+    const key = `${state.project.bpm}:${state.project.timeSignature}`
+    if (!forceRestart && key === this.lastMetronomeKey) return
+    this.lastMetronomeKey = key
+
+    if (state.isRecording && this.ctx.currentTime < this.recordStartAudioTime) {
+      // Wait until record start point after count-in (exact shared origin)
+      this.metronome.start(
+        this.ctx,
+        this.recordStartAudioTime,
+        this.recordStartSongSec,
+        state.project.bpm,
+        state.project.timeSignature,
+        this.recordStartSongSec,
+      )
+    } else {
+      // Share exact same audio clock origin as scheduled clips (zero 20ms drift)
+      const currentSongSec = this.getCurrentSongTime()
+      this.metronome.start(
+        this.ctx,
+        this.originAudioTime,
+        this.originSongSec,
+        state.project.bpm,
+        state.project.timeSignature,
+        currentSongSec,
+      )
+    }
+  }
+
+  private getCurrentSongTime(): number {
+    if (!this.ctx) return this.telemetry.playheadSec
+    const state = useDawStore.getState()
+    if (!state.isPlaying) return state.playheadSec
+    if (state.isRecording && this.ctx.currentTime < this.recordStartAudioTime) {
+      return this.recordStartSongSec
+    }
+    return Math.max(0, this.originSongSec + (this.ctx.currentTime - this.originAudioTime))
+  }
+
+  private resolvePlaybackBufferForProject(
+    project: Project,
+    track: Track,
+    assetId: string,
+  ): AudioBuffer | null {
+    const dry = this.bufferPool.getDryBuffer(assetId)
+    if (!dry) return null
+
+    const params = getEffectivePitchParams(project, track)
+    if (!isPitchProcessingActive(params)) {
+      return dry
+    }
+
+    const pitchHash = hashPitchSettings(params)
+    const rendered = this.bufferPool.getRenderedBuffer(assetId, dry.sampleRate, pitchHash)
+    return rendered ?? dry
+  }
+
+  private resolvePlaybackBuffer(track: Track, assetId: string): AudioBuffer | null {
+    return this.resolvePlaybackBufferForProject(useDawStore.getState().project, track, assetId)
+  }
+
+  private fadeAndDisconnectSource(
+    record: ActivePlaybackSource,
+    fadeStartAudioTime: number,
+    fadeSec: number,
+  ): void {
+    this.activeSources.delete(record)
+    const now = this.ctx?.currentTime ?? 0
+    const safeStart = Math.max(now, fadeStartAudioTime)
+    const stopTime = safeStart + fadeSec + 0.002
+
+    let disconnected = false
+    const cleanup = () => {
+      if (disconnected) return
+      disconnected = true
+      try {
+        record.src.disconnect()
+        record.gain.disconnect()
+      } catch {
+        // Ignore already-disconnected nodes
+      }
+    }
+
+    try {
+      record.src.onended = cleanup
+      record.gain.gain.cancelScheduledValues(safeStart)
+      record.gain.gain.setValueAtTime(record.gain.gain.value, safeStart)
+      record.gain.gain.linearRampToValueAtTime(0, safeStart + fadeSec)
+      record.src.stop(stopTime)
+      const fallbackMs = Math.max(25, Math.ceil((stopTime - now) * 1000) + 25)
+      setTimeout(cleanup, fallbackMs)
+    } catch {
+      cleanup()
+    }
+  }
+
+  private clipsEqual(a: readonly Clip[], b: readonly Clip[]): boolean {
+    if (a === b) return true
+    if (a.length !== b.length) return false
+    for (let i = 0; i < a.length; i++) {
+      const ca = a[i]
+      const cb = b[i]
+      if (
+        ca.id !== cb.id ||
+        ca.assetId !== cb.assetId ||
+        ca.timelineStart !== cb.timelineStart ||
+        ca.trimStart !== cb.trimStart ||
+        ca.duration !== cb.duration
+      ) {
+        return false
+      }
+    }
+    return true
+  }
+
+  private reconcilePlayingClipsWithStore(prevProject: Project, nextProject: Project): void {
+    const state = useDawStore.getState()
+    if (!this.ctx || !state.isPlaying || state.isRecording || state.isCountingIn) return
+
+    const now = this.ctx.currentTime
+    const prevById = new Map<string, Track>()
+    for (const t of prevProject.tracks) {
+      prevById.set(t.id, t)
+    }
+    const nextIds = new Set<string>(nextProject.tracks.map((t) => t.id))
+
+    // Stop sources for removed tracks
+    for (const rec of Array.from(this.activeSources)) {
+      if (!nextIds.has(rec.trackId)) {
+        this.fadeAndDisconnectSource(rec, now, 0.004)
+      }
+    }
+
+    const reschedAt = Math.max(this.originAudioTime, now + 0.01)
+    const reschedSongSec = Math.max(
+      this.originSongSec,
+      this.originSongSec + (reschedAt - this.originAudioTime),
+    )
+
+    // Reschedule any track whose clips changed (add/move/trim/split/delete/undo/redo)
+    for (const track of nextProject.tracks) {
+      const prevTrack = prevById.get(track.id)
+      if (prevTrack && this.clipsEqual(prevTrack.clips, track.clips)) {
+        continue
+      }
+      for (const rec of Array.from(this.activeSources)) {
+        if (rec.trackId === track.id) {
+          this.fadeAndDisconnectSource(rec, now, 0.004)
+        }
+      }
+      const strip = this.trackStrips.get(track.id)
+      if (!strip) continue
+      for (const clip of track.clips) {
+        this.scheduleClipSource(track, clip, strip, reschedSongSec, reschedAt)
+      }
+    }
+  }
+
+  private scheduleClipSource(
+    track: Track,
+    clip: Clip,
+    strip: TrackStripGraph,
+    fromSongSec: number,
+    startAudioTime: number,
+  ): void {
+    if (!this.ctx) return
+    const buffer = this.resolvePlaybackBuffer(track, clip.assetId)
+    if (!buffer) return
+
+    const clipStart = clip.timelineStart
+    const clipEnd = clip.timelineStart + clip.duration
+    if (clipEnd <= fromSongSec + 0.001) return
+
+    let when: number
+    let offset: number
+    let duration: number
+
+    if (clipStart >= fromSongSec) {
+      when = startAudioTime + (clipStart - fromSongSec)
+      offset = clip.trimStart
+      duration = clip.duration
+    } else {
+      const elapsed = fromSongSec - clipStart
+      when = startAudioTime
+      offset = clip.trimStart + elapsed
+      duration = clip.duration - elapsed
+    }
+
+    const maxAvailable = buffer.duration - offset
+    if (maxAvailable <= 0.001) return
+    duration = Math.min(duration, maxAvailable)
+    if (duration <= 0.001) return
+
+    const src = this.ctx.createBufferSource()
+    src.buffer = buffer
+
+    const clipGain = this.ctx.createGain()
+    const fade = Math.min(EDGE_MICRO_FADE_SEC, duration * 0.25)
+    clipGain.gain.setValueAtTime(0, when)
+    clipGain.gain.linearRampToValueAtTime(1, when + fade)
+    clipGain.gain.setValueAtTime(1, Math.max(when + fade, when + duration - fade))
+    clipGain.gain.linearRampToValueAtTime(0, when + duration)
+
+    src.connect(clipGain)
+    clipGain.connect(strip.input)
+
+    const record: ActivePlaybackSource = {
+      trackId: track.id,
+      clipId: clip.id,
+      assetId: clip.assetId,
+      clip,
+      src,
+      gain: clipGain,
+    }
+    this.activeSources.add(record)
+
+    src.onended = () => {
+      this.activeSources.delete(record)
+      try {
+        src.disconnect()
+        clipGain.disconnect()
+      } catch {
+        // Ignore
+      }
+    }
+
+    src.start(when, offset, duration)
+  }
+
+  private scheduleAllClips(fromSongSec: number, startAudioTime: number): void {
+    this.stopAllSources()
+    this.syncTracksWithStore()
+    const { project } = useDawStore.getState()
+
+    // Schedule ALL tracks (muted tracks run at gain=0 so live Mute/Solo toggles ramp in cleanly!)
+    for (const track of project.tracks) {
+      const strip = this.trackStrips.get(track.id)
+      if (!strip) continue
+      for (const clip of track.clips) {
+        this.scheduleClipSource(track, clip, strip, fromSongSec, startAudioTime)
+      }
+    }
+  }
+
+  private stopAllSources(): void {
+    const now = this.ctx?.currentTime ?? 0
+    for (const record of Array.from(this.activeSources)) {
+      this.fadeAndDisconnectSource(record, now, 0.004)
+    }
+  }
+
+  /**
+   * 15ms crossfade hot-swap when pitchWorker finishes rendering a clip while live playback is running.
+   */
+  private hotSwapPlayingSources(trackId: string, assetId: string, nextBuffer: AudioBuffer): void {
+    const state = useDawStore.getState()
+    if (!this.ctx || !state.isPlaying || state.isRecording || state.isCountingIn) return
+    const strip = this.trackStrips.get(trackId)
+    if (!strip) return
+
+    const track = state.project.tracks.find((t) => t.id === trackId)
+    if (!track) return
+    const currentClipsById = new Map<string, Clip>(track.clips.map((c) => [c.id, c]))
+
+    const now = this.ctx.currentTime
+    const swapAt = Math.max(this.originAudioTime, now + 0.005)
+    const swapSongSec = this.originSongSec + (swapAt - this.originAudioTime)
+
+    const matching = Array.from(this.activeSources).filter(
+      (s) => s.trackId === trackId && s.assetId === assetId,
+    )
+
+    for (const oldRec of matching) {
+      // Always use the latest clip from store; never resurrect deleted clips from stale snapshots
+      const clip = currentClipsById.get(oldRec.clipId)
+      if (!clip || clip.assetId !== assetId) {
+        this.fadeAndDisconnectSource(oldRec, swapAt, 0.004)
+        continue
+      }
+
+      const clipStart = clip.timelineStart
+      const clipEnd = clipStart + clip.duration
+      if (clipEnd <= swapSongSec + HOTSWAP_CROSSFADE_SEC + 0.005) continue
+
+      let newWhen: number
+      let newOffset: number
+      let newDuration: number
+
+      if (clipStart > swapSongSec) {
+        newWhen = this.originAudioTime + (clipStart - this.originSongSec)
+        newOffset = clip.trimStart
+        newDuration = clip.duration
+      } else {
+        const elapsed = swapSongSec - clipStart
+        newWhen = swapAt
+        newOffset = clip.trimStart + elapsed
+        newDuration = clip.duration - elapsed
+      }
+
+      const maxAvail = nextBuffer.duration - newOffset
+      if (maxAvail <= 0.005) continue
+      newDuration = Math.min(newDuration, maxAvail)
+      if (newDuration <= 0.005) continue
+
+      // Create replacement source with 15ms fade-in and 5ms tail micro-fade
+      const newSrc = this.ctx.createBufferSource()
+      newSrc.buffer = nextBuffer
+      const newGain = this.ctx.createGain()
+
+      const fadeIn =
+        clipStart > swapSongSec
+          ? Math.min(EDGE_MICRO_FADE_SEC, newDuration * 0.25)
+          : Math.min(HOTSWAP_CROSSFADE_SEC, newDuration * 0.4)
+      const fadeOut = Math.min(EDGE_MICRO_FADE_SEC, newDuration * 0.25)
+
+      newGain.gain.setValueAtTime(0, newWhen)
+      newGain.gain.linearRampToValueAtTime(1, newWhen + fadeIn)
+      newGain.gain.setValueAtTime(1, Math.max(newWhen + fadeIn, newWhen + newDuration - fadeOut))
+      newGain.gain.linearRampToValueAtTime(0, newWhen + newDuration)
+
+      newSrc.connect(newGain)
+      newGain.connect(strip.input)
+
+      const newRec: ActivePlaybackSource = {
+        trackId,
+        clipId: clip.id,
+        assetId,
+        clip,
+        src: newSrc,
+        gain: newGain,
+      }
+      this.activeSources.add(newRec)
+      newSrc.onended = () => {
+        this.activeSources.delete(newRec)
+        try {
+          newSrc.disconnect()
+          newGain.disconnect()
+        } catch {
+          // Ignore
+        }
+      }
+      newSrc.start(newWhen, newOffset, newDuration)
+
+      // Smoothly crossfade out old source over 15ms, stop, and disconnect via onended
+      this.fadeAndDisconnectSource(oldRec, swapAt, HOTSWAP_CROSSFADE_SEC)
+    }
+  }
+
+  async play(): Promise<void> {
+    this.init()
+    const state = useDawStore.getState()
+    if (state.isRecording || state.isCountingIn || this.isStartingRecord) return
+
+    const myGen = ++this.transportGen
+    const ctx = await this.ensureRunningContext()
+    const latestState = useDawStore.getState()
+    if (myGen !== this.transportGen || latestState.isRecording || latestState.isCountingIn) {
+      return
+    }
+
+    this.originSongSec = Math.max(0, latestState.playheadSec)
+    this.originAudioTime = ctx.currentTime + PLAYBACK_LOOKAHEAD_SEC
+
+    this.scheduleAllClips(this.originSongSec, this.originAudioTime)
+
+    latestState.setPlaying(true)
+    this.telemetry.playheadSec = this.originSongSec
+    this.syncMetronomeWithStore(true)
+    this.updateActiveFlagAndPump()
+  }
+
+  pause(): void {
+    this.transportGen++
+    const state = useDawStore.getState()
+    if (state.isRecording || state.isCountingIn || this.isStartingRecord) {
+      void this.stopRecording()
+      return
+    }
+    const currentSec = this.getCurrentSongTime()
+    this.stopAllSources()
+    this.metronome.stopAll()
+    this.lastMetronomeKey = ''
+
+    this.telemetry.playheadSec = currentSec
+    state.setPlayheadSec(currentSec)
+    state.setPlaying(false)
+    this.resetOutputMeters()
+    this.updateActiveFlagAndPump()
+  }
+
+  stop(): void {
+    this.transportGen++
+    const state = useDawStore.getState()
+    if (state.isRecording || state.isCountingIn || this.isStartingRecord) {
+      void this.stopRecording()
+      return
+    }
+    this.stopAllSources()
+    this.metronome.stopAll()
+    this.lastMetronomeKey = ''
+
+    this.telemetry.playheadSec = 0
+    state.setPlayheadSec(0)
+    state.setPlaying(false)
+    this.resetOutputMeters()
+    this.updateActiveFlagAndPump()
+  }
+
+  seek(sec: number): void {
+    const clamped = Math.max(0, Number.isFinite(sec) ? sec : 0)
+    const state = useDawStore.getState()
+    if (state.isRecording || state.isCountingIn) return
+
+    this.telemetry.playheadSec = clamped
+    state.setPlayheadSec(clamped)
+
+    if (state.isPlaying && this.ctx) {
+      this.originSongSec = clamped
+      this.originAudioTime = this.ctx.currentTime + PLAYBACK_LOOKAHEAD_SEC
+      this.scheduleAllClips(this.originSongSec, this.originAudioTime)
+      this.syncMetronomeWithStore(true)
+    }
+  }
+
+  // --- Mic Capture Graph & Recording ---
+
+  private attachMicStreamToGraph(stream: MediaStream): void {
+    if (!this.ctx) return
+    if (this.connectedMicStream === stream && this.recorderWorkletNode && this.micSourceNode) {
+      return
+    }
+
+    this.disconnectMicNodes()
+
+    const micSource = this.ctx.createMediaStreamSource(stream)
+    // Preserve discrete multi-channel CoreAudio routing (ch1..ch8) without stereo speaker downmix
+    micSource.channelInterpretation = 'discrete'
+    const workletNode = new AudioWorkletNode(this.ctx, 'inton-recorder-processor', {
+      numberOfInputs: 1,
+      numberOfOutputs: 1,
+      channelCountMode: 'max',
+      channelInterpretation: 'discrete',
+    })
+
+    // Silent sink keeps AudioWorklet pulling quanta without audible speaker feedback
+    const silentSink = this.ctx.createGain()
+    silentSink.gain.setValueAtTime(0, this.ctx.currentTime)
+
+    workletNode.port.onmessage = (event: MessageEvent<RecorderWorkletEvent>) => {
+      this.handleRecorderWorkletMessage(event.data)
+    }
+
+    const cfg = this.micManager.getConfig()
+    workletNode.port.postMessage({ type: 'channel', channelMode: cfg.channelMode })
+
+    micSource.connect(workletNode)
+    workletNode.connect(silentSink)
+    silentSink.connect(this.ctx.destination)
+
+    this.micSourceNode = micSource
+    this.recorderWorkletNode = workletNode
+    this.silentSinkGain = silentSink
+    this.connectedMicStream = stream
+  }
+
+  private disconnectMicNodes(): void {
+    try {
+      this.micSourceNode?.disconnect()
+    } catch {
+      // Ignore
+    }
+    try {
+      if (this.recorderWorkletNode) {
+        this.recorderWorkletNode.port.onmessage = null
+        this.recorderWorkletNode.disconnect()
+      }
+    } catch {
+      // Ignore
+    }
+    try {
+      this.silentSinkGain?.disconnect()
+    } catch {
+      // Ignore
+    }
+    this.micSourceNode = null
+    this.recorderWorkletNode = null
+    this.silentSinkGain = null
+    this.connectedMicStream = null
+    this.telemetry.inputChannelPeaks = [0, 0]
+  }
+
+  private handleRecorderWorkletMessage(msg: RecorderWorkletEvent): void {
+    if (!msg || typeof msg !== 'object') return
+
+    if (msg.type === 'peaks') {
+      this.telemetry.inputChannelPeaks = msg.channelPeaks
+      this.micManager.reportWorkletPeaks(
+        msg.channelCount,
+        msg.channelPeaks,
+        this.micManager.getConfig().channelMode,
+      )
+      return
+    }
+
+    if (msg.type === 'chunk') {
+      this.recordedChunks.push(msg.samples)
+      this.recordedSampleCount += msg.samples.length
+      this.telemetry.liveRecordingPeaks.push(msg.peak)
+      return
+    }
+
+    if (msg.type === 'stopped') {
+      const resolve = this.stopFlushResolver
+      this.stopFlushResolver = null
+      resolve?.()
+    }
+  }
+
+  async acquireMicPreview(): Promise<void> {
+    this.init()
+    this.previewLeaseActive = true
+    try {
+      const ctx = await this.ensureRunningContext()
+      await this.ensureRecorderWorkletLoaded(ctx)
+      const stream = await this.micManager.acquireLease('preview')
+      if (!stream) {
+        this.previewLeaseActive = false
+        if (!this.micManager.hasActiveStream()) {
+          this.disconnectMicNodes()
+        }
+        return
+      }
+      if (!this.previewLeaseActive) {
+        this.micManager.releaseLease('preview')
+        if (!this.micManager.hasActiveStream()) {
+          this.disconnectMicNodes()
+        }
+        return
+      }
+      this.attachMicStreamToGraph(stream)
+    } catch (err) {
+      this.previewLeaseActive = false
+      this.micManager.releaseLease('preview')
+      if (!this.micManager.hasActiveStream()) {
+        this.disconnectMicNodes()
+      }
+      const message = err instanceof Error ? err.message : 'Unable to start microphone preview.'
+      useDawStore.getState().setActiveBanner({ type: 'error', message })
+    } finally {
+      this.updateActiveFlagAndPump()
+    }
+  }
+
+  releaseMicPreview(): void {
+    this.previewLeaseActive = false
+    this.micManager.releaseLease('preview')
+    if (!this.micManager.hasActiveStream()) {
+      this.disconnectMicNodes()
+    }
+    this.updateActiveFlagAndPump()
+  }
+
+  async refreshMicDevices(): Promise<void> {
+    await this.micManager.refreshDevices()
+  }
+
+  async setInputConfig(patch: Partial<AudioInputConfig>): Promise<void> {
+    const state = useDawStore.getState()
+    const currentDeviceId = this.micManager.getConfig().deviceId
+    const wantsDeviceSwitch =
+      patch.deviceId !== undefined && patch.deviceId !== currentDeviceId
+
+    if (wantsDeviceSwitch && (state.isRecording || state.isCountingIn || this.isStartingRecord)) {
+      state.setActiveBanner({
+        type: 'warning',
+        message: 'Stop recording before switching audio input devices.',
+      })
+      const safePatch: Partial<AudioInputConfig> = { ...patch }
+      delete safePatch.deviceId
+      delete safePatch.deviceLabel
+      if (safePatch.channelMode === undefined && safePatch.latencyOffsetMs === undefined) {
+        return
+      }
+      patch = safePatch
+    }
+
+    await this.micManager.setConfig(patch)
+    const cfg = this.micManager.getConfig()
+    if (this.recorderWorkletNode) {
+      this.recorderWorkletNode.port.postMessage({
+        type: 'channel',
+        channelMode: cfg.channelMode,
+      })
+    }
+    if (patch.latencyOffsetMs !== undefined) {
+      useDawStore.getState().setLatencyOffsetMs(cfg.latencyOffsetMs)
+    }
+  }
+
+  getInputConfig(): AudioInputConfig {
+    return this.micManager.getConfig()
+  }
+
+  getMicDiagnostics(): MicDiagnosticsState {
+    return this.micManager.getDiagnostics()
+  }
+
+  subscribeDiagnostics(cb: (s: MicDiagnosticsState) => void): () => void {
+    return this.micManager.subscribeDiagnostics(cb)
+  }
+
+  async requestMicPermissionAndRefresh(): Promise<void> {
+    await this.micManager.requestPermissionAndRefresh()
+  }
+
+  async startRecording(): Promise<void> {
+    this.init()
+    const store = useDawStore.getState()
+    if (this.isStartingRecord || this.isStoppingRecord || store.isRecording || store.isCountingIn) {
+      return
+    }
+
+    const myGen = ++this.transportGen
+    this.isStartingRecord = true
+    let acquiredRecordLease = false
+
+    try {
+      // Find record-armed track; if none armed, arm selected track or first vocal track
+      let armedTrack = store.project.tracks.find((t) => t.recordArmed)
+      if (!armedTrack) {
+        const candidate =
+          store.project.tracks.find((t) => t.id === store.selectedTrackId) ??
+          store.project.tracks.find((t) => t.kind === 'vocal') ??
+          store.project.tracks[0]
+        if (!candidate) {
+          store.setActiveBanner({
+            type: 'warning',
+            message: 'Add a vocal track before recording.',
+          })
+          return
+        }
+        store.setTrackRecordArmed(candidate.id, true)
+        armedTrack = useDawStore.getState().project.tracks.find((t) => t.id === candidate.id)
+      }
+      if (!armedTrack) return
+      const targetTrackId = armedTrack.id
+
+      const ctx = await this.ensureRunningContext()
+      if (myGen !== this.transportGen) return
+
+      await this.ensureRecorderWorkletLoaded(ctx)
+      if (myGen !== this.transportGen) return
+
+      const stream = await this.micManager.acquireLease('record')
+      if (!stream) {
+        const diag = this.micManager.getDiagnostics()
+        useDawStore.getState().setActiveBanner({
+          type: 'error',
+          message:
+            diag.errorMessage ??
+            'Microphone access is unavailable. Check macOS Privacy & Security → Microphone.',
+        })
+        return
+      }
+      acquiredRecordLease = true
+
+      // Re-validate transport generation and track existence after async TCC/getUserMedia awaits
+      const latestState = useDawStore.getState()
+      const validatedTrack =
+        latestState.project.tracks.find((t) => t.id === targetTrackId) ??
+        latestState.project.tracks.find((t) => t.recordArmed)
+      if (myGen !== this.transportGen || !validatedTrack) {
+        this.micManager.releaseLease('record')
+        acquiredRecordLease = false
+        if (!this.micManager.hasActiveStream()) {
+          this.disconnectMicNodes()
+        }
+        return
+      }
+
+      this.attachMicStreamToGraph(stream)
+      if (!this.recorderWorkletNode) {
+        throw new Error('Recorder AudioWorklet failed to initialize.')
+      }
+
+      // Stop any prior playback before rolling into recording
+      this.stopAllSources()
+      this.metronome.stopAll()
+      this.lastMetronomeKey = ''
+
+      const project = latestState.project
+      this.recordingTrackId = validatedTrack.id
+      this.recordStartSongSec = Math.max(0, latestState.playheadSec)
+      this.recordedChunks = []
+      this.recordedSampleCount = 0
+
+      const baseStartAudioTime = ctx.currentTime + 0.05
+      if (project.countInEnabled) {
+        const { recordStartAudioTime } = this.metronome.scheduleCountIn(
+          ctx,
+          baseStartAudioTime,
+          project.bpm,
+          project.timeSignature,
+        )
+        this.recordStartAudioTime = recordStartAudioTime
+        latestState.setCountingIn(true)
+      } else {
+        this.recordStartAudioTime = baseStartAudioTime
+        latestState.setCountingIn(false)
+      }
+
+      this.originSongSec = this.recordStartSongSec
+      this.originAudioTime = this.recordStartAudioTime
+
+      // Schedule playback of existing backing/vocal tracks synchronized to record start
+      this.scheduleAllClips(this.recordStartSongSec, this.recordStartAudioTime)
+
+      // Initialize live recording telemetry
+      this.telemetry.playheadSec = this.recordStartSongSec
+      this.telemetry.liveRecordingPeaks = []
+      this.telemetry.liveRecordingStartSec = this.recordStartSongSec
+      this.telemetry.liveRecordingDurationSec = 0
+      this.telemetry.liveRecordingTrackId = validatedTrack.id
+
+      // Start sample-accurate worklet capture
+      this.recorderWorkletNode.port.postMessage({
+        type: 'channel',
+        channelMode: this.micManager.getConfig().channelMode,
+      })
+      this.recorderWorkletNode.port.postMessage({
+        type: 'start',
+        startAudioTime: this.recordStartAudioTime,
+      })
+
+      latestState.setRecording(true)
+      latestState.setPlaying(true)
+      this.syncMetronomeWithStore(true)
+      this.updateActiveFlagAndPump()
+    } catch (err) {
+      if (acquiredRecordLease) {
+        this.micManager.releaseLease('record')
+        if (!this.micManager.hasActiveStream()) {
+          this.disconnectMicNodes()
+        }
+      }
+      const message = err instanceof Error ? err.message : 'Failed to start recording.'
+      useDawStore.getState().setActiveBanner({ type: 'error', message })
+      useDawStore.getState().setRecording(false)
+      useDawStore.getState().setCountingIn(false)
+      useDawStore.getState().setPlaying(false)
+      this.updateActiveFlagAndPump()
+    } finally {
+      this.isStartingRecord = false
+    }
+  }
+
+  async stopRecording(): Promise<void> {
+    this.transportGen++
+    const store = useDawStore.getState()
+    if (this.isStoppingRecord || (!store.isRecording && !store.isCountingIn)) return
+    this.isStoppingRecord = true
+
+    try {
+      this.stopAllSources()
+      this.metronome.stopAll()
+      this.lastMetronomeKey = ''
+
+      // Flush partial audio buffer from recorderWorklet cleanly with safety timeout
+      if (this.recorderWorkletNode) {
+        const flushed = new Promise<void>((resolve) => {
+          const timeoutId = setTimeout(() => {
+            if (this.stopFlushResolver) {
+              this.stopFlushResolver = null
+              resolve()
+            }
+          }, 400)
+          this.stopFlushResolver = () => {
+            clearTimeout(timeoutId)
+            resolve()
+          }
+        })
+        this.recorderWorkletNode.port.postMessage({ type: 'stop' })
+        await flushed
+      }
+
+      const ctx = this.ctx
+      const sampleRate = ctx?.sampleRate ?? 48000
+      const totalSamples = this.recordedSampleCount
+      const trackId = this.recordingTrackId
+
+      if (ctx && trackId && totalSamples > 0) {
+        const monoSamples = concatFloat32Chunks(this.recordedChunks, totalSamples)
+        const baseLatency = (ctx.baseLatency ?? 0) + (ctx.outputLatency ?? 0)
+        const manualOffsetSec = (useDawStore.getState().project.latencyOffsetMs ?? 0) / 1000
+        const totalLatencySec = baseLatency + manualOffsetSec
+
+        const { timelineStart, trimStart } = computeLatencyCompensation(
+          this.recordStartSongSec,
+          totalLatencySec,
+        )
+
+        const rawDurationSec = totalSamples / sampleRate
+        const audibleDuration = rawDurationSec - trimStart
+
+        if (audibleDuration >= MIN_CLIP_DURATION_SEC) {
+          const audioBuffer = ctx.createBuffer(1, totalSamples, sampleRate)
+          audioBuffer.getChannelData(0).set(monoSamples)
+
+          const assetId = generateId()
+          this.bufferPool.setDryBuffer(assetId, audioBuffer)
+
+          const takeNumber =
+            (useDawStore.getState().project.tracks.find((t) => t.id === trackId)?.clips.length ??
+              0) + 1
+          const clipName = `Take ${takeNumber}`
+
+          const assetMeta: AssetMeta = {
+            id: assetId,
+            name: clipName,
+            sampleRate,
+            numberOfChannels: 1,
+            duration: rawDurationSec,
+            sourceKind: 'recorded',
+          }
+
+          const clip: Clip = {
+            id: generateId(),
+            assetId,
+            name: clipName,
+            timelineStart,
+            trimStart,
+            duration: audibleDuration,
+          }
+
+          const committed = useDawStore.getState().commitRecordedClip(trackId, assetMeta, clip)
+          if (committed) {
+            this.telemetry.playheadSec = timelineStart + audibleDuration
+            useDawStore.getState().setPlayheadSec(this.telemetry.playheadSec)
+            this.schedulePitchRendersForProject(true)
+          } else {
+            // Evict dry buffer immediately if commitRecordedClip rejected the clip
+            this.bufferPool.garbageCollect(getReferencedAssetIds(useDawStore.getState()))
+          }
+        } else {
+          useDawStore.getState().setRecording(false)
+          useDawStore.getState().setCountingIn(false)
+        }
+      } else {
+        useDawStore.getState().setRecording(false)
+        useDawStore.getState().setCountingIn(false)
+      }
+    } finally {
+      this.recordedChunks = []
+      this.recordedSampleCount = 0
+      this.recordingTrackId = null
+      this.telemetry.liveRecordingTrackId = null
+      this.telemetry.liveRecordingPeaks = []
+      this.telemetry.liveRecordingDurationSec = 0
+
+      useDawStore.getState().setPlaying(false)
+      useDawStore.getState().setRecording(false)
+      useDawStore.getState().setCountingIn(false)
+
+      // Guaranteed mic lease release & track.stop() in finally
+      this.micManager.releaseLease('record')
+      if (!this.micManager.hasActiveStream()) {
+        this.disconnectMicNodes()
+      }
+
+      this.resetOutputMeters()
+      this.isStoppingRecord = false
+      this.updateActiveFlagAndPump()
+    }
+  }
+
+  // --- Pitch Worker Orchestration ---
+
+  private trackAssetKey(trackId: string, assetId: string): string {
+    return `${trackId}:${assetId}`
+  }
+
+  private handleDisabledBackingTrack(track: Track): void {
+    const uniqueAssetIds = new Set<string>(track.clips.map((c) => c.assetId))
+    let swappedAny = false
+
+    for (const assetId of uniqueAssetIds) {
+      const key = this.trackAssetKey(track.id, assetId)
+      const hadNonDry =
+        (this.lastSubmittedHash.has(key) && this.lastSubmittedHash.get(key) !== 'dry') ||
+        (this.lastCompletedHash.has(key) && this.lastCompletedHash.get(key) !== 'dry') ||
+        this.renderingKeys.has(key) ||
+        this.queuedRenderKeys.has(key)
+
+      if (!hadNonDry) continue
+
+      const nextRev = (this.trackRevisions.get(track.id) ?? 0) + 1
+      this.trackRevisions.set(track.id, nextRev)
+      this.lastSubmittedHash.set(key, 'dry')
+      this.lastCompletedHash.set(key, 'dry')
+      this.renderingKeys.delete(key)
+      this.queuedRenderKeys.delete(key)
+
+      const dry = this.bufferPool.getDryBuffer(assetId)
+      if (dry && useDawStore.getState().isPlaying && !useDawStore.getState().isRecording) {
+        this.hotSwapPlayingSources(track.id, assetId, dry)
+      }
+      swappedAny = true
+    }
+
+    if (swappedAny) {
+      this.notifyPitchUpdateSubscribers()
+    }
+  }
+
+  private schedulePitchRendersForProject(immediate = false): void {
+    const { project } = useDawStore.getState()
+    for (const track of project.tracks) {
+      if (track.clips.length === 0) continue
+      // Skip pitch analysis on backing tracks unless user explicitly enabled pitch correction,
+      // but if pitch was previously enabled and just got disabled, hot-swap back to dry!
+      if (track.kind === 'backing' && !track.pitch.enabled) {
+        this.handleDisabledBackingTrack(track)
+        continue
+      }
+
+      const params = getEffectivePitchParams(project, track)
+      const pitchHash = hashPitchSettings(params)
+      const uniqueAssetIds = new Set<string>(track.clips.map((c) => c.assetId))
+
+      let needsWork = false
+      for (const assetId of uniqueAssetIds) {
+        if (!this.bufferPool.hasDryBuffer(assetId)) continue
+        const key = this.trackAssetKey(track.id, assetId)
+        const hasContour = this.bufferPool.getPitchContour(track.id, assetId) !== null
+        const dry = this.bufferPool.getDryBuffer(assetId)
+        const hasRendered =
+          pitchHash === 'dry' ||
+          (dry !== null &&
+            this.bufferPool.getRenderedBuffer(assetId, dry.sampleRate, pitchHash) !== null)
+        if (!hasContour || !hasRendered || this.lastSubmittedHash.get(key) !== pitchHash) {
+          needsWork = true
+          break
+        }
+      }
+
+      if (!needsWork) continue
+
+      const existingTimer = this.trackDebounceTimers.get(track.id)
+      if (existingTimer) {
+        clearTimeout(existingTimer)
+        this.trackDebounceTimers.delete(track.id)
+      }
+
+      if (immediate) {
+        this.dispatchTrackPitchRender(track.id)
+      } else {
+        const timer = setTimeout(() => {
+          this.trackDebounceTimers.delete(track.id)
+          this.dispatchTrackPitchRender(track.id)
+        }, PITCH_DEBOUNCE_MS)
+        this.trackDebounceTimers.set(track.id, timer)
+      }
+    }
+  }
+
+  private dispatchAssetPitchRender(trackId: string, assetId: string, revision: number): void {
+    if (!this.pitchWorker) return
+    const { project } = useDawStore.getState()
+    const track = project.tracks.find((t) => t.id === trackId)
+    if (!track || track.clips.length === 0) return
+    if (track.kind === 'backing' && !track.pitch.enabled) {
+      this.handleDisabledBackingTrack(track)
+      return
+    }
+    if (!track.clips.some((c) => c.assetId === assetId)) return
+
+    const dry = this.bufferPool.getDryBuffer(assetId)
+    if (!dry) return
+
+    const params: EffectivePitchParams = getEffectivePitchParams(project, track)
+    const pitchHash = hashPitchSettings(params)
+    const key = this.trackAssetKey(trackId, assetId)
+
+    const existingContour = this.bufferPool.getPitchContour(trackId, assetId)
+    const existingRendered =
+      pitchHash === 'dry'
+        ? dry
+        : this.bufferPool.getRenderedBuffer(assetId, dry.sampleRate, pitchHash)
+
+    // Fast path: already cached with exact same hash & contour
+    if (existingContour && existingRendered && this.lastCompletedHash.get(key) === pitchHash) {
+      this.lastSubmittedHash.set(key, pitchHash)
+      this.queuedRenderKeys.delete(key)
+      if (useDawStore.getState().isPlaying && !useDawStore.getState().isRecording) {
+        this.hotSwapPlayingSources(trackId, assetId, existingRendered)
+      }
+      this.notifyPitchUpdateSubscribers()
+      return
+    }
+
+    // 1-in-flight coalescing per (trackId, assetId): avoid queuing duplicate full-PCM jobs
+    if (this.inFlightKeyJobs.has(key)) {
+      this.queuedRenderKeys.add(key)
+      this.lastSubmittedHash.set(key, pitchHash)
+      this.renderingKeys.set(key, revision)
+      this.notifyPitchUpdateSubscribers()
+      return
+    }
+
+    const analysisKey = `${assetId}:${Math.round(dry.sampleRate)}`
+    const useContourOnly = pitchHash === 'dry' && this.analyzedWorkerAssets.has(analysisKey)
+    let channels: Float32Array[] = []
+    let transferables: Transferable[] = []
+
+    if (!useContourOnly) {
+      const copied = this.bufferPool.getDryChannelsCopy(assetId)
+      if (!copied) return
+      channels = copied
+      transferables = copied.map((c) => c.buffer)
+    }
+
+    const jobId = this.nextJobId++
+    this.lastSubmittedHash.set(key, pitchHash)
+    this.renderingKeys.set(key, revision)
+    this.inFlightKeyJobs.set(key, jobId)
+
+    let resolveJob!: () => void
+    const jobPromise = new Promise<void>((resolve) => {
+      resolveJob = resolve
+    })
+    void jobPromise
+    this.pendingJobs.set(jobId, { trackId, assetId, revision, resolve: resolveJob })
+
+    const req: PitchWorkerRequest = {
+      type: 'render',
+      jobId,
+      revision,
+      trackId,
+      assetId,
+      sampleRate: dry.sampleRate,
+      pitchHash,
+      channels,
+      params,
+      contourOnly: useContourOnly,
+    }
+    this.pitchWorker.postMessage(req, transferables)
+    this.notifyPitchUpdateSubscribers()
+  }
+
+  private dispatchTrackPitchRender(trackId: string): void {
+    if (!this.pitchWorker) return
+    const { project } = useDawStore.getState()
+    const track = project.tracks.find((t) => t.id === trackId)
+    if (!track || track.clips.length === 0) return
+    if (track.kind === 'backing' && !track.pitch.enabled) {
+      this.handleDisabledBackingTrack(track)
+      return
+    }
+
+    const nextRevision = (this.trackRevisions.get(trackId) ?? 0) + 1
+    this.trackRevisions.set(trackId, nextRevision)
+
+    const uniqueAssetIds = new Set<string>(track.clips.map((c) => c.assetId))
+    for (const assetId of uniqueAssetIds) {
+      this.dispatchAssetPitchRender(trackId, assetId, nextRevision)
+    }
+  }
+
+  private drainQueuedRender(trackId: string, assetId: string): void {
+    const key = this.trackAssetKey(trackId, assetId)
+    if (!this.queuedRenderKeys.has(key)) return
+    this.queuedRenderKeys.delete(key)
+    const nextRevision = (this.trackRevisions.get(trackId) ?? 0) + 1
+    this.trackRevisions.set(trackId, nextRevision)
+    this.dispatchAssetPitchRender(trackId, assetId, nextRevision)
+  }
+
+  private handleWorkerMessage(msg: PitchWorkerResponse): void {
+    if (!msg || typeof msg !== 'object') return
+
+    if (msg.type === 'error') {
+      const pending = this.pendingJobs.get(msg.jobId)
+      if (pending) {
+        this.pendingJobs.delete(msg.jobId)
+        const key = this.trackAssetKey(pending.trackId, pending.assetId)
+        if (this.inFlightKeyJobs.get(key) === msg.jobId) {
+          this.inFlightKeyJobs.delete(key)
+        }
+        // Only clear renderingKeys if this error belongs to the current revision
+        const errRev = msg.revision ?? pending.revision
+        if (this.renderingKeys.get(key) === errRev) {
+          this.renderingKeys.delete(key)
+        }
+        pending.resolve()
+        this.drainQueuedRender(pending.trackId, pending.assetId)
+      }
+      console.error('[Inton] pitchWorker job failed:', msg.message)
+      this.notifyPitchUpdateSubscribers()
+      return
+    }
+
+    if (msg.type === 'rendered') {
+      const pending = this.pendingJobs.get(msg.jobId)
+      if (pending) {
+        this.pendingJobs.delete(msg.jobId)
+      }
+
+      const key = this.trackAssetKey(msg.trackId, msg.assetId)
+      if (this.inFlightKeyJobs.get(key) === msg.jobId) {
+        this.inFlightKeyJobs.delete(key)
+      }
+
+      // If dry buffer was evicted while worker was running, discard result without creating AudioContext
+      const dry = this.bufferPool.getDryBuffer(msg.assetId)
+      if (!dry) {
+        this.queuedRenderKeys.delete(key)
+        if (this.renderingKeys.get(key) === msg.revision) {
+          this.renderingKeys.delete(key)
+        }
+        pending?.resolve()
+        return
+      }
+
+      this.analyzedWorkerAssets.add(`${msg.assetId}:${Math.round(msg.sampleRate)}`)
+
+      // If a newer coalesced request arrived while this job was in flight, dispatch it immediately
+      if (this.queuedRenderKeys.has(key)) {
+        pending?.resolve()
+        this.drainQueuedRender(msg.trackId, msg.assetId)
+        return
+      }
+
+      const latestRev = this.trackRevisions.get(msg.trackId) ?? 0
+      if (msg.revision < latestRev) {
+        pending?.resolve()
+        return
+      }
+
+      const state = useDawStore.getState()
+      const trackExists = state.project.tracks.some((t) => t.id === msg.trackId)
+      if (!trackExists) {
+        if (this.renderingKeys.get(key) === msg.revision) {
+          this.renderingKeys.delete(key)
+        }
+        pending?.resolve()
+        return
+      }
+
+      let renderedBuffer: AudioBuffer | null = dry
+
+      if (msg.pitchHash !== 'dry' && msg.channels.length > 0) {
+        const ctx = this.ctx ?? this.createAudioContextGraph()
+        const numFrames = msg.channels[0].length
+        const buf = ctx.createBuffer(msg.channels.length, numFrames, msg.sampleRate)
+        for (let ch = 0; ch < msg.channels.length; ch++) {
+          buf.getChannelData(ch).set(msg.channels[ch])
+        }
+        this.bufferPool.setRenderedBuffer(msg.assetId, msg.sampleRate, msg.pitchHash, buf)
+        renderedBuffer = buf
+      }
+
+      this.bufferPool.setPitchContour(msg.trackId, msg.assetId, msg.contour)
+      this.lastCompletedHash.set(key, msg.pitchHash)
+      if (this.renderingKeys.get(key) === msg.revision) {
+        this.renderingKeys.delete(key)
+      }
+
+      if (renderedBuffer && state.isPlaying && !state.isRecording && !state.isCountingIn) {
+        this.hotSwapPlayingSources(msg.trackId, msg.assetId, renderedBuffer)
+      }
+
+      pending?.resolve()
+      this.notifyPitchUpdateSubscribers()
+    }
+  }
+
+  private async ensureAllPitchRenders(): Promise<void> {
+    // Flush any debounced render timers immediately
+    const pendingTrackIds = Array.from(this.trackDebounceTimers.keys())
+    for (const trackId of pendingTrackIds) {
+      const timer = this.trackDebounceTimers.get(trackId)
+      if (timer) clearTimeout(timer)
+      this.trackDebounceTimers.delete(trackId)
+      this.dispatchTrackPitchRender(trackId)
+    }
+
+    this.schedulePitchRendersForProject(true)
+
+    if (
+      this.pendingJobs.size === 0 &&
+      this.queuedRenderKeys.size === 0 &&
+      this.trackDebounceTimers.size === 0
+    ) {
+      return
+    }
+
+    // Poll until all in-flight & coalesced jobs resolve (with safety cap)
+    const start = performance.now()
+    while (
+      (this.pendingJobs.size > 0 ||
+        this.queuedRenderKeys.size > 0 ||
+        this.trackDebounceTimers.size > 0) &&
+      performance.now() - start < 60_000
+    ) {
+      await sleep(20)
+    }
+  }
+
+  getWaveformPeaks(assetId: string, bins = 400): Float32Array | null {
+    return this.bufferPool.getWaveformPeaks(assetId, bins)
+  }
+
+  getTrackPitchContour(trackId: string, assetId: string): PitchContourOutput | null {
+    return this.bufferPool.getPitchContour(trackId, assetId)
+  }
+
+  subscribePitchUpdates(cb: () => void): () => void {
+    this.pitchUpdateSubscribers.add(cb)
+    return () => {
+      this.pitchUpdateSubscribers.delete(cb)
+    }
+  }
+
+  private notifyPitchUpdateSubscribers(): void {
+    for (const cb of this.pitchUpdateSubscribers) {
+      try {
+        cb()
+      } catch {
+        // Isolate subscriber errors
+      }
+    }
+  }
+
+  isAssetRendering(trackId: string, assetId: string): boolean {
+    return this.renderingKeys.has(this.trackAssetKey(trackId, assetId))
+  }
+
+  // --- Telemetry Pump (only runs while audio/mic is active) ---
+
+  private resetOutputMeters(): void {
+    for (const key of this.telemetry.trackPeaks.keys()) {
+      this.telemetry.trackPeaks.set(key, 0)
+    }
+    for (const key of this.telemetry.trackGainReductionDb.keys()) {
+      this.telemetry.trackGainReductionDb.set(key, 0)
+    }
+    this.telemetry.masterPeakL = 0
+    this.telemetry.masterPeakR = 0
+    this.telemetry.liveCentsDeviation = null
+    this.telemetry.liveDetectedNote = '--'
+  }
+
+  private updateActiveFlagAndPump(): void {
+    const state = useDawStore.getState()
+    const active =
+      state.isPlaying ||
+      state.isRecording ||
+      this.previewLeaseActive ||
+      this.micManager.hasActiveStream()
+    this.telemetry.isAudioActive = active
+    if (active) {
+      this.startTelemetryPump()
+    } else {
+      this.stopTelemetryPump()
+    }
+  }
+
+  private startTelemetryPump(): void {
+    if (this.telemetryRafId !== null || typeof requestAnimationFrame === 'undefined') return
+    const tick = () => {
+      this.telemetryRafId = null
+      this.sampleTelemetryFrame()
+      if (this.telemetry.isAudioActive) {
+        this.telemetryRafId = requestAnimationFrame(tick)
+      }
+    }
+    this.telemetryRafId = requestAnimationFrame(tick)
+  }
+
+  private stopTelemetryPump(): void {
+    if (this.telemetryRafId !== null && typeof cancelAnimationFrame !== 'undefined') {
+      cancelAnimationFrame(this.telemetryRafId)
+      this.telemetryRafId = null
+    }
+  }
+
+  private sampleTelemetryFrame(): void {
+    const state = useDawStore.getState()
+    const ctx = this.ctx
+
+    if (state.isPlaying && ctx) {
+      if (state.isRecording) {
+        if (ctx.currentTime >= this.recordStartAudioTime) {
+          if (state.isCountingIn) {
+            state.setCountingIn(false)
+          }
+          const elapsed = Math.max(0, ctx.currentTime - this.recordStartAudioTime)
+          this.telemetry.liveRecordingDurationSec = elapsed
+          this.telemetry.playheadSec = this.recordStartSongSec + elapsed
+        } else {
+          this.telemetry.liveRecordingDurationSec = 0
+          this.telemetry.playheadSec = this.recordStartSongSec
+        }
+      } else {
+        this.telemetry.playheadSec = Math.max(
+          0,
+          this.originSongSec + (ctx.currentTime - this.originAudioTime),
+        )
+      }
+    }
+
+    for (const [trackId, strip] of this.trackStrips.entries()) {
+      this.telemetry.trackPeaks.set(trackId, state.isPlaying ? strip.getPeakLevel() : 0)
+      this.telemetry.trackGainReductionDb.set(
+        trackId,
+        state.isPlaying ? strip.getGainReductionDb() : 0,
+      )
+    }
+
+    if (this.masterGraph && state.isPlaying) {
+      const { left, right } = this.masterGraph.getPeaks()
+      this.telemetry.masterPeakL = left
+      this.telemetry.masterPeakR = right
+    } else {
+      this.telemetry.masterPeakL = 0
+      this.telemetry.masterPeakR = 0
+    }
+
+    // Update live pitch readout from selected (or first vocal) track's active clip contour
+    if (state.isPlaying && !state.isRecording) {
+      const track =
+        state.project.tracks.find((t) => t.id === state.selectedTrackId) ??
+        state.project.tracks.find((t) => t.kind === 'vocal') ??
+        null
+      const playhead = this.telemetry.playheadSec
+      let foundNote = '--'
+      let foundCents: number | null = null
+
+      if (track) {
+        const activeClip = track.clips.find(
+          (c) => playhead >= c.timelineStart && playhead <= c.timelineStart + c.duration,
+        )
+        if (activeClip) {
+          const contour = this.bufferPool.getPitchContour(track.id, activeClip.assetId)
+          if (contour && contour.frameCentersSec.length > 0) {
+            const assetTime = activeClip.trimStart + (playhead - activeClip.timelineStart)
+            const frameIdx = findNearestFrameIndex(contour.frameCentersSec, assetTime)
+            if (frameIdx >= 0 && contour.voiced[frameIdx] === 1) {
+              const params = getEffectivePitchParams(state.project, track)
+              const activeMidi = isPitchProcessingActive(params)
+                ? contour.correctedMidi[frameIdx]
+                : contour.rawMidi[frameIdx]
+              if (Number.isFinite(activeMidi)) {
+                const nearestInt = Math.round(activeMidi)
+                foundCents = Math.round((activeMidi - nearestInt) * 100)
+                foundNote = midiToNoteName(activeMidi)
+              }
+            }
+          }
+        }
+      }
+
+      this.telemetry.liveCentsDeviation = foundCents
+      this.telemetry.liveDetectedNote = foundNote
+    } else {
+      this.telemetry.liveCentsDeviation = null
+      this.telemetry.liveDetectedNote = '--'
+    }
+  }
+
+  // --- Audio Import, Demo Session, Project Save/Open, Export WAV ---
+
+  private async decodeArrayBufferToAudioBuffer(
+    ctx: AudioContext,
+    arrayBuffer: ArrayBuffer,
+  ): Promise<AudioBuffer> {
+    try {
+      return await ctx.decodeAudioData(arrayBuffer.slice(0))
+    } catch (webAudioErr) {
+      // Fallback to pure-TS WAV decoder for 24-bit/32-bit WAVs if Web Audio rejects them
+      try {
+        const decoded = decodeWav(new Uint8Array(arrayBuffer))
+        const numFrames = decoded.channels[0]?.length ?? 0
+        const buf = ctx.createBuffer(decoded.channels.length, numFrames, decoded.sampleRate)
+        for (let ch = 0; ch < decoded.channels.length; ch++) {
+          buf.getChannelData(ch).set(decoded.channels[ch])
+        }
+        return buf
+      } catch {
+        throw webAudioErr
+      }
+    }
+  }
+
+  async importAudioBuffer(name: string, arrayBuffer: ArrayBuffer): Promise<void> {
+    this.init()
+    const ctx = await this.ensureAudioContextCreated()
+    const audioBuffer = await this.decodeArrayBufferToAudioBuffer(ctx, arrayBuffer)
+
+    if (audioBuffer.duration < MIN_CLIP_DURATION_SEC) {
+      useDawStore.getState().setActiveBanner({
+        type: 'warning',
+        message: `"${name}" is shorter than ${MIN_CLIP_DURATION_SEC}s and could not be imported.`,
+      })
+      return
+    }
+
+    const assetId = generateId()
+    this.bufferPool.setDryBuffer(assetId, audioBuffer)
+
+    const meta: AssetMeta = {
+      id: assetId,
+      name,
+      sampleRate: audioBuffer.sampleRate,
+      numberOfChannels: audioBuffer.numberOfChannels,
+      duration: audioBuffer.duration,
+      sourceKind: 'imported',
+    }
+
+    const added = useDawStore.getState().addImportedTrack(meta, 0, name)
+    if (!added) {
+      // Evict orphaned dry buffer immediately if store rejected the import (e.g. recording/count-in)
+      this.bufferPool.garbageCollect(getReferencedAssetIds(useDawStore.getState()))
+    }
+  }
+
+  async loadDemoSession(): Promise<void> {
+    this.init()
+    if (useDawStore.getState().isRecording || useDawStore.getState().isCountingIn) {
+      await this.stopRecording()
+    } else if (useDawStore.getState().isPlaying) {
+      this.stop()
+    }
+
+    await window.intonApi?.resetActiveProject().catch(() => undefined)
+
+    const ctx = await this.ensureAudioContextCreated()
+    const demo = generateDemoSession(ctx.sampleRate)
+
+    const vocalBuffer = ctx.createBuffer(
+      demo.vocalChannels.length,
+      demo.vocalChannels[0].length,
+      demo.sampleRate,
+    )
+    for (let ch = 0; ch < demo.vocalChannels.length; ch++) {
+      vocalBuffer.getChannelData(ch).set(demo.vocalChannels[ch])
+    }
+
+    const padBuffer = ctx.createBuffer(
+      demo.padChannels.length,
+      demo.padChannels[0].length,
+      demo.sampleRate,
+    )
+    for (let ch = 0; ch < demo.padChannels.length; ch++) {
+      padBuffer.getChannelData(ch).set(demo.padChannels[ch])
+    }
+
+    const vocalAssetId = generateId()
+    const padAssetId = generateId()
+
+    this.bufferPool.clearAll()
+    this.lastSubmittedHash.clear()
+    this.lastCompletedHash.clear()
+    this.inFlightKeyJobs.clear()
+    this.queuedRenderKeys.clear()
+    this.analyzedWorkerAssets.clear()
+    this.bufferPool.setDryBuffer(vocalAssetId, vocalBuffer)
+    this.bufferPool.setDryBuffer(padAssetId, padBuffer)
+
+    const vocalTrack = createTrack('vocal', '01 LEAD VOCAL', true)
+    vocalTrack.pitch.enabled = true
+    vocalTrack.pitch.mode = 'scale'
+    vocalTrack.pitch.useProjectKey = true
+    vocalTrack.pitch.strength = 0.65
+    vocalTrack.pitch.glideMs = 80
+    vocalTrack.pitch.vibratoPreserve = 0.7
+    vocalTrack.pitch.addVibratoDepthCents = 25
+    vocalTrack.pitch.addVibratoRateHz = 5.5
+    vocalTrack.pitch.addVibratoOnsetMs = 220
+    vocalTrack.tone.hpf = '80'
+    vocalTrack.tone.warmthDb = 1.5
+    vocalTrack.tone.presenceDb = 1.5
+    vocalTrack.tone.airDb = 1.0
+    vocalTrack.tone.compress = 0.25
+    vocalTrack.tone.room = 0.18
+
+    const vocalClip: Clip = {
+      id: generateId(),
+      assetId: vocalAssetId,
+      name: 'Demo Vocal Take',
+      timelineStart: 0,
+      trimStart: 0,
+      duration: vocalBuffer.duration,
+    }
+    vocalTrack.clips = [vocalClip]
+
+    const padTrack = createTrack('backing', '02 BACKING PAD', false)
+    padTrack.volume = 0.72
+    padTrack.pitch.enabled = false
+    padTrack.tone.hpf = 'off'
+
+    const padClip: Clip = {
+      id: generateId(),
+      assetId: padAssetId,
+      name: 'C Major Pad',
+      timelineStart: 0,
+      trimStart: 0,
+      duration: padBuffer.duration,
+    }
+    padTrack.clips = [padClip]
+
+    const demoProject: Project = {
+      schemaVersion: PROJECT_SCHEMA_VERSION,
+      id: generateId(),
+      name: 'Inton Demo Session',
+      bpm: demo.bpm,
+      timeSignature: '4/4',
+      projectKey: 0, // C
+      projectScale: 'major',
+      metronomeEnabled: false,
+      countInEnabled: true,
+      latencyOffsetMs: this.micManager.getConfig().latencyOffsetMs,
+      tracks: [vocalTrack, padTrack],
+      assets: {
+        [vocalAssetId]: {
+          id: vocalAssetId,
+          name: 'Demo Vocal Take',
+          sampleRate: vocalBuffer.sampleRate,
+          numberOfChannels: vocalBuffer.numberOfChannels,
+          duration: vocalBuffer.duration,
+          sourceKind: 'demo',
+        },
+        [padAssetId]: {
+          id: padAssetId,
+          name: 'C Major Pad',
+          sampleRate: padBuffer.sampleRate,
+          numberOfChannels: padBuffer.numberOfChannels,
+          duration: padBuffer.duration,
+          sourceKind: 'demo',
+        },
+      },
+    }
+
+    useDawStore.getState().loadProject(demoProject, [])
+    useDawStore.getState().selectClip(vocalTrack.id, vocalClip.id)
+    this.telemetry.playheadSec = 0
+    this.syncTracksWithStore()
+    this.schedulePitchRendersForProject(true)
+  }
+
+  async saveProject(saveAs: boolean): Promise<void> {
+    this.init()
+    const api = window.intonApi
+    if (!api) {
+      useDawStore.getState().setActiveBanner({
+        type: 'warning',
+        message: 'Project file saving requires the Inton desktop application.',
+      })
+      return
+    }
+
+    const savedProjectRef = useDawStore.getState().project
+    const requiredAssetIds = Object.keys(savedProjectRef.assets)
+
+    const beginRes = await api.beginSaveProject({
+      projectJson: JSON.stringify(savedProjectRef, null, 2),
+      saveAs,
+      suggestedName: savedProjectRef.name,
+      requiredAssetIds,
+    })
+
+    if (beginRes.canceled) return
+    if (beginRes.error || !beginRes.transferId) {
+      useDawStore.getState().setActiveBanner({
+        type: 'error',
+        message: beginRes.error ?? 'Unable to begin saving project.',
+      })
+      return
+    }
+
+    const transferId = beginRes.transferId
+    try {
+      const toUpload = beginRes.assetIdsToUpload ?? []
+      for (const assetId of toUpload) {
+        const buffer = this.bufferPool.getDryBuffer(assetId)
+        if (!buffer) {
+          throw new Error(`Missing audio buffer for asset ${assetId}`)
+        }
+        const channels: Float32Array[] = []
+        for (let ch = 0; ch < buffer.numberOfChannels; ch++) {
+          channels.push(buffer.getChannelData(ch))
+        }
+        const wavBytes = encodeWav(channels, buffer.sampleRate, 32)
+        for (let offset = 0; offset < wavBytes.byteLength; offset += IPC_CHUNK_BYTES) {
+          const slice = wavBytes.subarray(
+            offset,
+            Math.min(wavBytes.byteLength, offset + IPC_CHUNK_BYTES),
+          )
+          const chunkRes = await api.writeProjectAssetChunk({
+            transferId,
+            assetId,
+            data: slice,
+          })
+          if (!chunkRes.ok) {
+            throw new Error(chunkRes.error ?? `Failed to upload asset ${assetId}`)
+          }
+        }
+      }
+
+      const commitRes = await api.commitProjectSave({ transferId })
+      if (!commitRes.ok) {
+        throw new Error(commitRes.error ?? 'Failed to commit project save.')
+      }
+
+      // Only clear isDirty if the project was NOT mutated while the save dialog/upload was open
+      const currentState = useDawStore.getState()
+      if (currentState.project === savedProjectRef) {
+        currentState.markProjectSaved(commitRes.savedName, commitRes.persistedAssetIds)
+      } else if (commitRes.persistedAssetIds) {
+        currentState.setPersistedAssetIds(commitRes.persistedAssetIds)
+      }
+    } catch (err) {
+      await api.closeProjectTransfer({ transferId }).catch(() => undefined)
+      useDawStore.getState().setActiveBanner({
+        type: 'error',
+        message: err instanceof Error ? err.message : 'Failed to save project.',
+      })
+    }
+  }
+
+  async openProject(): Promise<void> {
+    this.init()
+    const api = window.intonApi
+    if (!api) {
+      useDawStore.getState().setActiveBanner({
+        type: 'warning',
+        message: 'Opening .inton projects requires the Inton desktop application.',
+      })
+      return
+    }
+
+    if (useDawStore.getState().isRecording || useDawStore.getState().isCountingIn) {
+      await this.stopRecording()
+    } else if (useDawStore.getState().isPlaying) {
+      this.stop()
+    }
+
+    const openRes = await api.openProject()
+    if (openRes.canceled) return
+    if (openRes.error || !openRes.transferId || !openRes.projectJson) {
+      useDawStore.getState().setActiveBanner({
+        type: 'error',
+        message: openRes.error ?? 'Failed to open project file.',
+      })
+      return
+    }
+
+    const transferId = openRes.transferId
+    try {
+      const parsed = JSON.parse(openRes.projectJson) as Project
+      if (parsed.schemaVersion !== PROJECT_SCHEMA_VERSION) {
+        throw new Error(`Unsupported project version: ${String(parsed.schemaVersion)}`)
+      }
+
+      const ctx = await this.ensureAudioContextCreated()
+      const assetSizes = openRes.assetSizes ?? {}
+      const loadedBuffers = new Map<string, AudioBuffer>()
+
+      for (const [assetId, expectedSize] of Object.entries(assetSizes)) {
+        const chunks: Uint8Array[] = []
+        let offset = 0
+        let totalRead = 0
+        while (true) {
+          const res = await api.readProjectAssetChunk({
+            transferId,
+            assetId,
+            offset,
+            length: IPC_CHUNK_BYTES,
+          })
+          if (res.data.byteLength > 0) {
+            chunks.push(res.data)
+            offset += res.data.byteLength
+            totalRead += res.data.byteLength
+          }
+          if (res.done || (expectedSize > 0 && totalRead >= expectedSize)) break
+          if (res.data.byteLength === 0) break
+        }
+
+        const merged = new Uint8Array(totalRead)
+        let writePos = 0
+        for (const chunk of chunks) {
+          merged.set(chunk, writePos)
+          writePos += chunk.byteLength
+        }
+
+        const decoded = decodeWav(merged)
+        const numFrames = decoded.channels[0]?.length ?? 0
+        const buf = ctx.createBuffer(decoded.channels.length, numFrames, decoded.sampleRate)
+        for (let ch = 0; ch < decoded.channels.length; ch++) {
+          buf.getChannelData(ch).set(decoded.channels[ch])
+        }
+        loadedBuffers.set(assetId, buf)
+      }
+
+      this.bufferPool.clearAll()
+      this.lastSubmittedHash.clear()
+      this.lastCompletedHash.clear()
+      this.inFlightKeyJobs.clear()
+      this.queuedRenderKeys.clear()
+      this.analyzedWorkerAssets.clear()
+      for (const [assetId, buf] of loadedBuffers.entries()) {
+        this.bufferPool.setDryBuffer(assetId, buf)
+      }
+
+      if (openRes.projectName) {
+        parsed.name = openRes.projectName
+      }
+
+      useDawStore.getState().loadProject(parsed, Object.keys(assetSizes))
+      this.telemetry.playheadSec = 0
+      this.syncTracksWithStore()
+      this.schedulePitchRendersForProject(true)
+    } catch (err) {
+      useDawStore.getState().setActiveBanner({
+        type: 'error',
+        message: err instanceof Error ? err.message : 'Failed to load project.',
+      })
+    } finally {
+      await api.closeProjectTransfer({ transferId }).catch(() => undefined)
+    }
+  }
+
+  async exportStereoWav(options: ExportWavOptions): Promise<void> {
+    this.init()
+    const api = window.intonApi
+
+    let transferId: string | undefined
+    if (api) {
+      const beginRes = await api.beginExportWav({ defaultFilename: options.filename })
+      if (beginRes.canceled) return
+      if (beginRes.error || !beginRes.transferId) {
+        useDawStore.getState().setActiveBanner({
+          type: 'error',
+          message: beginRes.error ?? 'Failed to open export destination.',
+        })
+        return
+      }
+      transferId = beginRes.transferId
+    }
+
+    try {
+      // Wait for all pending pitch renders, then snapshot latest project right before rendering
+      await this.ensureAllPitchRenders()
+      const exportProject = useDawStore.getState().project
+
+      const wavBytes = await exportProjectToWav({
+        project: exportProject,
+        options,
+        ensureAllPitchRenders: async () => undefined,
+        resolveClipBuffer: async (track, clip) =>
+          this.resolvePlaybackBufferForProject(exportProject, track, clip.assetId),
+      })
+
+      if (api && transferId) {
+        for (let offset = 0; offset < wavBytes.byteLength; offset += IPC_CHUNK_BYTES) {
+          const slice = wavBytes.subarray(
+            offset,
+            Math.min(wavBytes.byteLength, offset + IPC_CHUNK_BYTES),
+          )
+          const chunkRes = await api.writeExportWavChunk({
+            transferId,
+            data: slice,
+          })
+          if (!chunkRes.ok) {
+            throw new Error(chunkRes.error ?? 'Failed to write WAV export chunk.')
+          }
+        }
+
+        const commitRes = await api.commitExportWav({ transferId })
+        if (!commitRes.ok) {
+          throw new Error(commitRes.error ?? 'Failed to finalize WAV export.')
+        }
+        useDawStore.getState().setActiveBanner({
+          type: 'info',
+          message: `Exported stereo WAV: ${commitRes.savedName ?? options.filename}`,
+        })
+      } else if (typeof document !== 'undefined') {
+        // Browser preview fallback download
+        const blob = new Blob([wavBytes.buffer as ArrayBuffer], { type: 'audio/wav' })
+        const url = URL.createObjectURL(blob)
+        const a = document.createElement('a')
+        a.href = url
+        a.download = options.filename.endsWith('.wav') ? options.filename : `${options.filename}.wav`
+        a.click()
+        URL.revokeObjectURL(url)
+      }
+    } catch (err) {
+      if (api && transferId) {
+        await api.closeProjectTransfer({ transferId }).catch(() => undefined)
+      }
+      useDawStore.getState().setActiveBanner({
+        type: 'error',
+        message: err instanceof Error ? err.message : 'WAV export failed.',
+      })
+    }
+  }
+}
+
+export const audioEngine = new AudioEngine()
