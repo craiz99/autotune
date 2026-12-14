@@ -54,7 +54,16 @@ export async function exportProjectToWav(params: OfflineExportParams): Promise<U
   const totalDurationSec = songEndSec + REVERB_TAIL_SEC
   const totalFrames = Math.max(1, Math.ceil(totalDurationSec * targetSampleRate))
 
-  const offlineCtx = new OfflineAudioContext(2, totalFrames, targetSampleRate)
+  const OfflineCtxCtor =
+    typeof OfflineAudioContext !== 'undefined'
+      ? OfflineAudioContext
+      : (globalThis as unknown as { webkitOfflineAudioContext?: typeof OfflineAudioContext })
+          .webkitOfflineAudioContext
+  if (!OfflineCtxCtor) {
+    throw new Error('Offline audio rendering is unavailable in this browser.')
+  }
+
+  const offlineCtx = new OfflineCtxCtor(2, totalFrames, targetSampleRate)
   const sharedRoomIR = createRoomIrBuffer(offlineCtx, targetSampleRate)
   const master = buildMasterGraph(offlineCtx, false)
 

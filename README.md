@@ -74,9 +74,11 @@ You can audition Inton's subtle pitch correction, interactive note-target editin
 1. Click **`DEMO`** in the top bar (or press **`⇧⌘D`**). Inton synthesizes a realistic formant vocal phrase (with gentle pitch drift and a sustained final note) alongside a warm stereo backing pad, pre-configured with **`65% STRENGTH`**, **`25¢ ADD VIB`**, **`HPF 80 Hz`**, **`25% COMPRESS`**, and **`18% ROOM`**.
 2. Press **`Space`** to play.
 3. In **`01 / PITCH`**:
-   - Click **`EXPAND`** in the top-right corner of the Pitch Editor to open the taller note-target view (`COMPACT` returns to the compact height).
+   - Click **`L/R`** / **`L/R COMPARE`** (put on headphones!) to hear your original dry vocal in the **Left** speaker and the pitch-corrected vocal in the **Right** speaker side-by-side (`L: RAW · R: TUNED`) without affecting exported stereo WAVs.
+   - Change the **Project Key** or **Scale** in the top bar — active vocal tracks following the project key automatically snap to the new scale immediately.
+   - Click **`EXPAND`** in the top-right corner of the Pitch Editor to open the spacious **full-width Pitch Editor** (with a **`01 / PITCH` | `02 / TONE`** tab bar, **`H-ZOOM`** `1×–8×`, **`V-ZOOM`** `1×–3×`, trackpad pinch / `⌘+Scroll` zoom, and an overview scrollbar).
    - Hover over any detected note block to inspect the live **`SUNG → AIM`** pitch and cents readout.
-   - Drag any note block up or down (up to ±5 semitones) to aim pitch correction at a specific target note — Inton plays a soft reference pitch tone as you cross semitones and highlights overridden notes in Swiss Red.
+   - Drag any note block up or down across the full vocal range (**`C2–C6`**, up to **`±15 st`** per note with smooth edge auto-scrolling) — Inton plays a soft reference pitch tone as you cross semitones and highlights overridden notes in Swiss Red.
    - Double-click an overridden note (or press **`Backspace`** / **`Delete`** while focused) to return it to auto-scale, or click **`RESET (N)`** to reset all manual overrides for the inspected clip.
    - Switch between **`CHROMATIC`**, **`SCALE`** (`C Major`), and **`CUSTOM`** note tiles, sweep **`STRENGTH`** and **`GLIDE`**, adjust **`ADD VIB`**, and toggle **`A/B BYPASS`** to hear the difference.
 4. **Scrub effortlessly** anywhere in your take:
@@ -85,6 +87,16 @@ You can audition Inton's subtle pitch correction, interactive note-target editin
    - Click **`+ VOCAL`** directly below your tracks (or **`+`** in the **`LAYERS`** header / press **`⇧⌘N`**) to create, select, and auto-arm a new vocal layer in one undoable step, ready to record harmonies immediately.
    - Click **`+ AUDIO`** (or drag-and-drop any audio file onto the window) to import a backing track or stem onto a new layer.
 6. In **`02 / TONE STRIP`**, audition **`HPF 80 Hz`**, **`25% COMPRESS`**, and **`18% ROOM`**, try dialing **`+2.0 dB WARMTH`** / **`+2.0 dB AIR`** or toggling **`A/B BYPASS`**, and click **`EXPORT WAV`** (**`⌘E`**) to render a normalized 24-bit stereo WAV.
+
+---
+
+## Install & Run on iPad
+
+Inton also ships with a standalone browser / iPadOS PWA build target (`npm run build:web` → `dist-web/`) with touch-friendly note dragging, two-finger pinch-to-zoom, and browser-native `.inton` Save & Open archives that open identically on Mac and iPad.
+
+See **[docs/IPAD.md](docs/IPAD.md)** for full step-by-step instructions covering both:
+- **Safari "Add to Home Screen" (PWA)** over HTTPS (Tailscale Serve, Cloudflare Pages, GitHub Pages, or Vercel — zero Xcode needed)
+- **Native iPadOS App** via **Capacitor + Xcode** over USB
 
 ---
 
@@ -134,9 +146,11 @@ tccutil reset Microphone com.inton.daw
 npm run typecheck      # Strict TypeScript check (main, preload, renderer, DSP, tests)
 npm test               # Vitest unit suites (DSP, codec, music theory, icon, store, audio & tests/main/)
 npm run build          # Production Electron + Vite build + worker/worklet verification
+npm run build:web      # Standalone iPad / Web PWA production bundle -> dist-web/
+npm run preview:ipad   # Serve dist-web/ over local LAN (port 4173) for iPad preview
 npm run test:e2e       # Playwright real Electron fake-mic end-to-end audio & export tests
 npm run install:mac    # 1-command native-arch build & atomic install into /Applications/Inton.app
-npm run generate:icon  # Regenerate build/icon.png (1024x1024 squircle) & 8-chunk build/icon.icns
+npm run generate:icon  # Regenerate macOS icon.png/icon.icns & opaque iPad/PWA icons
 ```
 
 ---

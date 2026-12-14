@@ -112,22 +112,24 @@ export const App: React.FC = () => {
       playheadCapRef.current.style.transform = playheadTransform
     }
 
-    // 2. Pitch Contour Playhead overlay (aligned with PITCH_LEFT_GUTTER / PITCH_RIGHT_PAD)
+    // 2. Pitch Contour Playhead overlay (aligned with zoomed viewport & dynamic gutter)
     if (pitchPlayheadRef.current) {
       const meta = contourMetaRef.current
       const parentW = pitchPlayheadRef.current.parentElement?.clientWidth ?? 0
-      const plotW = parentW - PITCH_LEFT_GUTTER - PITCH_RIGHT_PAD
+      const leftGutter = meta?.leftGutter ?? PITCH_LEFT_GUTTER
+      const rightPad = meta?.rightPad ?? PITCH_RIGHT_PAD
+      const plotW = parentW - leftGutter - rightPad
+      const viewStart = meta?.viewTimelineStart ?? meta?.timelineStart ?? 0
+      const viewDur = meta?.viewDuration ?? meta?.duration ?? 0
       if (
         meta &&
         plotW > 10 &&
-        activeSec >= meta.timelineStart - BOUNDARY_EPS &&
-        activeSec <= meta.timelineStart + meta.duration + BOUNDARY_EPS
+        viewDur > 0 &&
+        activeSec >= viewStart - BOUNDARY_EPS &&
+        activeSec <= viewStart + viewDur + BOUNDARY_EPS
       ) {
-        const frac = Math.max(
-          0,
-          Math.min(1, (activeSec - meta.timelineStart) / Math.max(0.05, meta.duration)),
-        )
-        const x = PITCH_LEFT_GUTTER + frac * plotW
+        const frac = Math.max(0, Math.min(1, (activeSec - viewStart) / Math.max(0.02, viewDur)))
+        const x = leftGutter + frac * plotW
         pitchPlayheadRef.current.style.opacity = '1'
         pitchPlayheadRef.current.style.transform = `translate3d(${x.toFixed(2)}px, 0, 0)`
       } else {
@@ -409,6 +411,7 @@ export const App: React.FC = () => {
       if (e.code === 'Space' && !mod && !e.altKey) {
         e.preventDefault()
         if (audioEngine.telemetry.isScrubbing) return
+        audioEngine.unlockAudioSync()
         if (store.isRecording || store.isCountingIn) {
           void audioEngine.stopRecording()
         } else if (store.isPlaying) {
@@ -422,6 +425,7 @@ export const App: React.FC = () => {
       if (key === 'r' && !mod && !e.altKey && !e.shiftKey) {
         e.preventDefault()
         if (audioEngine.telemetry.isScrubbing) return
+        audioEngine.unlockAudioSync()
         if (store.isRecording || store.isCountingIn) {
           void audioEngine.stopRecording()
         } else {
@@ -594,7 +598,7 @@ export const App: React.FC = () => {
   return (
     <div
       data-testid="inton-app"
-      className="flex flex-col w-screen h-screen overflow-hidden"
+      className="inton-app-shell flex flex-col overflow-hidden"
       style={{ backgroundColor: 'var(--bg-canvas)' }}
     >
       <TopBar timecodeRef={timecodeRef} micMeterElsRef={micMeterElsRef} />

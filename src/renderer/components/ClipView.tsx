@@ -317,6 +317,7 @@ export const ClipView: React.FC<ClipViewProps> = ({
         backgroundColor: 'var(--bg-surface)',
         border: isSelected ? '1.5px solid var(--ink-primary)' : '1px solid var(--border-strong)',
         cursor: isRecording ? 'default' : isDraggingMove ? 'grabbing' : 'grab',
+        touchAction: 'none',
       }}
     >
       {/* Clip Micro-Header */}
@@ -366,7 +367,7 @@ export const ClipView: React.FC<ClipViewProps> = ({
           onPointerCancel={handlePointerCancel}
           onLostPointerCapture={() => abortActiveDrag(true)}
           className="absolute top-0 bottom-0 left-0 hover:bg-black/10"
-          style={{ width: 6, cursor: 'ew-resize' }}
+          style={{ width: 8, cursor: 'ew-resize', touchAction: 'none' }}
         />
       )}
 
@@ -382,7 +383,7 @@ export const ClipView: React.FC<ClipViewProps> = ({
           onPointerCancel={handlePointerCancel}
           onLostPointerCapture={() => abortActiveDrag(true)}
           className="absolute top-0 bottom-0 right-0 hover:bg-black/10"
-          style={{ width: 6, cursor: 'ew-resize' }}
+          style={{ width: 8, cursor: 'ew-resize', touchAction: 'none' }}
         />
       )}
     </div>

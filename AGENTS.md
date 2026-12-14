@@ -58,8 +58,10 @@ Enforce one-way dependencies across the six layers below:
 | `npm test` | Run Vitest unit suites (`tests/dsp`, `tests/shared`, `tests/store`, `tests/audio`, `tests/main`) |
 | `npm run test:watch` | Interactive Vitest watch mode |
 | `npm run build` | Production `electron-vite build` + `scripts/verify-build.mjs` |
+| `npm run build:web` | Standalone iPad / Web PWA bundle (`vite.web.config.ts` → `dist-web/`) |
+| `npm run preview:ipad` | Serve `dist-web/` on LAN port 4173 for iPad preview |
 | `npm run test:e2e` | Real Electron Playwright E2E suite (`tests/e2e/app.e2e.spec.ts`) |
-| `npm run generate:icon` | Regenerate `build/icon.png` (1024×1024 squircle) & 8-chunk `build/icon.icns` |
+| `npm run generate:icon` | Regenerate macOS `build/icon.png` / `build/icon.icns` & opaque iPad/PWA icons |
 | `npm run install:mac` | 1-command native-arch `dir` build + safe atomic install to `/Applications/Inton.app` |
 | `npm run build:mac` | Build both `arm64` and `x64` `.app` + `.dmg` bundles (macOS only) |
 | `npm run build:mac:arm64` | Build Apple Silicon `.app` + `.dmg` (`--mac dmg dir --arm64 --publish=never`) |
@@ -85,11 +87,11 @@ Enforce one-way dependencies across the six layers below:
 
 ### Test Suite Layout (`tests/`)
 - `tests/dsp/` — Node unit tests for YIN pitch tracking, note segmentation, contour & override math, and TD-PSOLA synthesis (`yin`, `noteSegmentation`, `pitchContour`, `tdPsola`).
-- `tests/shared/` — Music theory, WAV codec, STORE-ZIP codec, and macOS PNG/ICNS icon format verification (`iconFormat.test.ts`).
-- `tests/store/` — Zustand transaction Undo/Redo, clip non-overlap, override quantization, and asset GC (`dawStore.test.ts`).
+- `tests/shared/` — Music theory, WAV codec, STORE-ZIP codec, and macOS/iPad PNG/ICNS icon format verification (`iconFormat.test.ts`).
+- `tests/store/` — Zustand transaction Undo/Redo, clip non-overlap, override quantization, auto key-snapping, L/R compare lifecycle, and asset GC (`dawStore.test.ts`).
 - `tests/audio/` — Pure audio mapping & channel routing assertions (`audioMapping.test.ts`).
 - `tests/main/` — Main-process `.inton` path/symlink validation & external open guards.
-- `tests/e2e/` — Real Electron fake-mic recording, pitch correction, `.inton` save/open, `1080×680` fit, and WAV export pitch verification (`app.e2e.spec.ts`).
+- `tests/e2e/` — Real Electron fake-mic recording, pitch correction, L/R compare, zoomable editor, `.inton` save/open, `1080×680` fit, and WAV export pitch verification (`app.e2e.spec.ts`).
 
 ---
 
@@ -100,12 +102,14 @@ Enforce one-way dependencies across the six layers below:
 - **Decomposed manual note override**: Inside an overridden note segment, target shift is decomposed as:
   `(ov.targetMidi - noteMeanSlow) + strength * (noteMeanSlow - mSlow[k])`
   so coarse transposition applies faithfully even when `strength === 0`, while `strength` controls fine pitch tightening.
-- **Pitch-shift safety clamp**: Total semitone delta passes through a piecewise-linear **`±6.0 st`** passthrough band with a C¹-smooth `tanh` shoulder asymptotically bounded to **`±7.5 st`** (`pitchContour.ts`).
-- **TD-PSOLA Hann LUT sentinel**: `HANN_LUT` (`src/dsp/tdPsola.ts`) allocates `HANN_LUT_SIZE + 2` entries with `HANN_LUT[HANN_LUT_SIZE] = HANN_LUT[HANN_LUT_SIZE + 1] = 0` so edge interpolation never reads out-of-bounds or produces `NaN`.
+- **Pitch-shift safety clamp**: Total semitone delta passes through a piecewise-linear **`±15.0 st`** passthrough band with a C¹-smooth `tanh` shoulder asymptotically bounded to **`±18.0 st`** (`pitchContour.ts`), supporting full `C2–C6` (`MIDI 36–84`) vocal-range shifting.
+- **TD-PSOLA wide-shift & Hann LUT invariants**: `HANN_LUT` (`src/dsp/tdPsola.ts`) allocates `HANN_LUT_SIZE + 2` entries with sentinel zeros. Keep single-epoch Hann radii (`0.6*ta..1.4*ta`) on downward shifts (never widen past `T_a` — causes `-12 st` spectral null); cap grain half-width toward `1.05 * T_s` + 25 Hz DC blocker only when `T_s < 0.75 * T_a`; scale RMS matching half-window to `max(10ms, 1.25 * segMaxTargetPeriod)` with `[0.30, 2.8]` clamp.
 - **Sample-rate-invariant Room IR**: `generateRoomIR()` (`src/dsp/impulseResponse.ts`) normalizes energy via vocal-band **`[200, 3000] Hz` DFT RMS** with `ConvolverNode.normalize = false`, keeping wet level identical across 44.1 / 48 / 96 kHz.
 - **Dry-bypass & override hashing**: `isDryPitchHash()` recognizes `'dry'`, `'dry:<mask>'`, and `'dry:<mask>:<ov>'`. `isPitchProcessingActive(params)` MUST return `true` whenever `noteOverrides.length > 0` (even if `strength === 0` and `addVibratoDepthCents === 0`), unless `enabled === false` or `bypassed === true`.
 
-### Audio Engine & Scrubbing (`src/audio/` & `src/store/`)
+### Audio Engine, L/R Compare & Scrubbing (`src/audio/` & `src/store/`)
+- **Live-only `L/R COMPARE` isolation**: `lrCompareTrackId` is non-undoable monitoring state that NEVER alters `isTrackAudible()` or offline WAV exports. `TrackStripGraph` routes Dry → `lrCompareInputL` and Wet → `lrCompareInputR` via `ChannelMergerNode(2)` with mono `Math.SQRT1_2` loudness matching and `setLrCompareMode(true)` bypassing pan/room/compressor cleanly; live pitch edits hot-swap ONLY `'lr-wet'`.
+- **Subpath-safe worklet URL & iPadOS Web Audio**: Resolve `recorderWorklet.js` via `new URL('./worklets/recorderWorklet.js', document.baseURI)` (never hardcode root `/worklets/...`); call `unlockAudioSync()` on gesture entry points; gate destructive 150 ms CoreAudio watchdog rebuilds to Electron desktop (`window.intonApi`).
 - **Zero-churn scrubbing**: Continuous timeline ruler, playhead handle, and Pitch Editor mini-ruler drags MUST go through `beginScrub()` -> `scrubTo(sec)` -> `endScrub()` — zero React re-renders and zero Web Audio node churn during pointer move; commit final seek/playback state once on `endScrub()`.
 - **Deferred node disconnect**: Call `.disconnect()` inside `onended` handlers rather than synchronously while fade-out ramps are still active, preventing audio clicks.
 - **Metronome bucket isolation**: Keep `countInNodes` and `loopNodes` in separate sets (`src/audio/metronome.ts`) so stopping playback or ending count-in never cuts off active clicks in the other bucket.
@@ -115,12 +119,12 @@ Enforce one-way dependencies across the six layers below:
 - **Inside-out `afterPack` ad-hoc signing**: `scripts/adhoc-sign.mjs` runs in `afterPack` — **NEVER** move it to `afterSign` while `mac.identity: null` (electron-builder skips `afterSign`). Sign deepest-first inside-out, **NEVER** pass `--deep` when signing, and **ALWAYS** verify with `codesign --verify --deep --strict`.
 - **Electron 33 media permission APIs**: In `src/main/micPermissions.ts`, `setPermissionRequestHandler` inspects `details.mediaTypes` (plural array — every entry must be `'audio'`), while `setPermissionCheckHandler` inspects `details.mediaType` (singular `'audio' | 'unknown'`). Always deny camera/video and `setDevicePermissionHandler(() => false)`.
 - **Discrete 8-channel CoreAudio**: Request `channelCount: { ideal: 8 }` and set `channelInterpretation = 'discrete'` so multi-input USB interfaces (Scarlett, Audient, UA) expose discrete channels 1–8 without downmix.
-- **150 ms CoreAudio watchdog**: `AudioEngine` monitors `AudioContext.currentTime` progress over 150 ms to catch wedged macOS audio clocks.
+- **150 ms CoreAudio watchdog**: `AudioEngine` monitors `AudioContext.currentTime` progress over 150 ms on Electron desktop to catch wedged macOS audio clocks.
 - **Strict split Prod/Dev CSP**: Configured in `src/main/index.ts` (while `src/main/protocol.ts` intentionally omits any restrictive `Permissions-Policy` header, which breaks `getUserMedia` on custom schemes).
 - **TCC `cdhash` on rebuild**: Rebuilding an ad-hoc signed `Inton.app` changes its `cdhash`; if macOS records digital zeros despite Microphone being enabled in System Settings, run `tccutil reset Microphone com.inton.daw` and relaunch.
 - **Finder `.inton` two-phase open**: Main queues external open paths, validates `.inton` on both raw and `fs.realpath` resolved paths, checks dirty-project confirmation via native dialog only after renderer accepts `requestId`, and defers committing `activeProjectPath` until `commitProjectOpen` succeeds so failed or rejected opens never hijack `Cmd+S`.
 - **Safe standalone install (`scripts/install-mac.mjs`)**: Detects native arch under Rosetta (`sysctl -n hw.optional.arm64`), builds the fast `dir` target, checks `pgrep` before sending `osascript` quit (avoiding Finder *"Where is Inton?"* popups and unsaved-changes hangs), stages on the same volume via `ditto --rsrc` + `xattr -cr` + `codesign --verify --deep --strict`, and swaps atomically with backup rollback.
-- **App icon & Finder UTI**: `build/icon.png` (1024×1024 RGBA, 824×824 Apple HIG squircle with 100 px transparent margin) and `build/icon.icns` (all 8 PNG chunks: `ic11, ic12, ic07, ic08, ic13, ic09, ic14, ic10`) are generated by `npm run generate:icon`; `.inton` files bind via `UTExportedTypeDeclarations` (`com.inton.project`).
+- **App icon & Finder UTI**: `build/icon.png` (1024×1024 RGBA, 824×824 Apple HIG squircle with 100 px transparent margin), `build/icon.icns` (all 8 PNG chunks: `ic11, ic12, ic07, ic08, ic13, ic09, ic14, ic10`), and opaque full-bleed iPad/PWA icons (`src/renderer/public/apple-touch-icon.png`, `icon-192.png`, `icon-512.png`) are generated by `npm run generate:icon`; `.inton` files bind via `UTExportedTypeDeclarations` (`com.inton.project`).
 
 ---
 

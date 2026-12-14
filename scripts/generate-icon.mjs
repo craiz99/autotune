@@ -14,6 +14,7 @@ import { deflateSync } from 'node:zlib'
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const ROOT = resolve(__dirname, '..')
 const BUILD_DIR = resolve(ROOT, 'build')
+const PUBLIC_DIR = resolve(ROOT, 'src/renderer/public')
 
 const SIZE = 1024
 const CENTER = 512
@@ -125,7 +126,7 @@ function blendOver(bgR, bgG, bgB, fgR, fgG, fgB, alpha) {
   return [bgR * inv + fgR * a, bgG * inv + fgG * a, bgB * inv + fgB * a]
 }
 
-function renderMasterIcon() {
+function renderMasterIcon(fullBleed = false) {
   const pixels = new Uint8ClampedArray(SIZE * SIZE * 4)
 
   // 4x4 stratified supersampling offsets for silky-smooth anti-aliased curves & squircle edge
@@ -134,22 +135,22 @@ function renderMasterIcon() {
 
   for (let py = 0; py < SIZE; py++) {
     const rowBase = py * SIZE * 4
-    // Coarse vertical skip outside squircle + margin
-    if (py < 96 || py > 928) continue
+    // Coarse vertical skip outside squircle + margin (disabled for full-bleed iPad/PWA icons)
+    if (!fullBleed && (py < 96 || py > 928)) continue
 
-    const vGrad = clamp01((py - 100) / 824)
+    const vGrad = fullBleed ? clamp01(py / SIZE) : clamp01((py - 100) / 824)
     const surfR = COLOR_SURFACE_TOP[0] + (COLOR_SURFACE_BOT[0] - COLOR_SURFACE_TOP[0]) * vGrad
     const surfG = COLOR_SURFACE_TOP[1] + (COLOR_SURFACE_BOT[1] - COLOR_SURFACE_TOP[1]) * vGrad
     const surfB = COLOR_SURFACE_TOP[2] + (COLOR_SURFACE_BOT[2] - COLOR_SURFACE_TOP[2]) * vGrad
 
     for (let px = 0; px < SIZE; px++) {
-      if (px < 96 || px > 928) continue
+      if (!fullBleed && (px < 96 || px > 928)) continue
 
-      const coarseSd = squircleSignedDist(px + 0.5, py + 0.5)
-      if (coarseSd > 2.5) continue
+      const coarseSd = fullBleed ? -100 : squircleSignedDist(px + 0.5, py + 0.5)
+      if (!fullBleed && coarseSd > 2.5) continue
 
       // Check if pixel is near any edge (squircle border, gridline, wave, or red dot)
-      const nearSquircleEdge = coarseSd > -6.0
+      const nearSquircleEdge = !fullBleed && coarseSd > -6.0
       const nearRedDot = Math.hypot(px + 0.5 - RED_DOT_X, py + 0.5 - RED_DOT_Y) <= RED_HALO_RADIUS + 4
       const nearWave =
         px >= WAVE_X0 - 24 &&
@@ -189,9 +190,9 @@ function renderMasterIcon() {
         for (let sx = 0; sx < ssOffsets.length; sx++) {
           const x = px + 0.5 + ssOffsets[sx]
 
-          const sd = squircleSignedDist(x, y)
-          if (sd > 0.5) continue
-          const shapeAlpha = sd < -0.5 ? 1 : 0.5 - sd
+          const sd = fullBleed ? -100 : squircleSignedDist(x, y)
+          if (!fullBleed && sd > 0.5) continue
+          const shapeAlpha = fullBleed ? 1 : sd < -0.5 ? 1 : 0.5 - sd
 
           let r = surfR
           let g = surfG
@@ -251,8 +252,8 @@ function renderMasterIcon() {
             }
           }
 
-          // 4. Crisp 2.5px architectural perimeter hairline inside the squircle edge
-          if (sd > -3.0) {
+          // 4. Crisp 2.5px architectural perimeter hairline inside the squircle edge (macOS only)
+          if (!fullBleed && sd > -3.0) {
             const borderCov = smoothstep(-3.0, -2.0, sd)
             ;[r, g, b] = blendOver(
               r,
@@ -279,7 +280,7 @@ function renderMasterIcon() {
       pixels[idx] = Math.round(accR / accA)
       pixels[idx + 1] = Math.round(accG / accA)
       pixels[idx + 2] = Math.round(accB / accA)
-      pixels[idx + 3] = Math.round(avgA * 255)
+      pixels[idx + 3] = fullBleed ? 255 : Math.round(avgA * 255)
     }
   }
 
@@ -421,11 +422,62 @@ function encodeIcns(entries) {
   return Buffer.concat([fileHeader, ...chunks], totalLength)
 }
 
+function resampleOpaqueRGBA(src, srcSize, dstSize) {
+  if (srcSize === dstSize) return src
+  const dst = new Uint8ClampedArray(dstSize * dstSize * 4)
+  const scale = srcSize / dstSize
+
+  for (let dy = 0; dy < dstSize; dy++) {
+    const sy0 = dy * scale
+    const sy1 = (dy + 1) * scale
+    const iy0 = Math.floor(sy0)
+    const iy1 = Math.min(srcSize - 1, Math.floor(sy1 - 1e-9))
+
+    for (let dx = 0; dx < dstSize; dx++) {
+      const sx0 = dx * scale
+      const sx1 = (dx + 1) * scale
+      const ix0 = Math.floor(sx0)
+      const ix1 = Math.min(srcSize - 1, Math.floor(sx1 - 1e-9))
+
+      let sumR = 0
+      let sumG = 0
+      let sumB = 0
+      let sumW = 0
+
+      for (let sy = iy0; sy <= iy1; sy++) {
+        const wy = Math.min(sy + 1, sy1) - Math.max(sy, sy0)
+        const rowOff = sy * srcSize * 4
+        for (let sx = ix0; sx <= ix1; sx++) {
+          const wx = Math.min(sx + 1, sx1) - Math.max(sx, sx0)
+          const w = wx * wy
+          const i = rowOff + sx * 4
+          sumR += src[i] * w
+          sumG += src[i + 1] * w
+          sumB += src[i + 2] * w
+          sumW += w
+        }
+      }
+
+      const outIdx = (dy * dstSize + dx) * 4
+      if (sumW > 1e-9) {
+        dst[outIdx] = Math.round(sumR / sumW)
+        dst[outIdx + 1] = Math.round(sumG / sumW)
+        dst[outIdx + 2] = Math.round(sumB / sumW)
+      }
+      dst[outIdx + 3] = 255
+    }
+  }
+
+  return dst
+}
+
 function main() {
   const t0 = Date.now()
   mkdirSync(BUILD_DIR, { recursive: true })
+  mkdirSync(PUBLIC_DIR, { recursive: true })
 
-  const rgba1024 = renderMasterIcon()
+  // 1. macOS squircle icon.png + 8-chunk icon.icns
+  const rgba1024 = renderMasterIcon(false)
   const pngBySize = new Map()
   const sizes = [1024, 512, 256, 128, 64, 32]
   for (const size of sizes) {
@@ -452,9 +504,21 @@ function main() {
   const iconIcnsPath = resolve(BUILD_DIR, 'icon.icns')
   writeFileSync(iconIcnsPath, icnsBuf)
 
+  // 2. Opaque full-bleed iPadOS & PWA icons (100% opaque so iPadOS never fills transparent corners black)
+  const fullBleed1024 = renderMasterIcon(true)
+  const pwaTargets = [
+    { name: 'apple-touch-icon.png', dim: 180 },
+    { name: 'icon-192.png', dim: 192 },
+    { name: 'icon-512.png', dim: 512 },
+  ]
+  for (const { name, dim } of pwaTargets) {
+    const rgba = resampleOpaqueRGBA(fullBleed1024, SIZE, dim)
+    writeFileSync(resolve(PUBLIC_DIR, name), encodePngRGBA(rgba, dim, dim))
+  }
+
   const elapsed = Date.now() - t0
   console.log(
-    `[generate-icon] Generated build/icon.png (${pngBySize.get(1024).length} bytes) and build/icon.icns (${icnsBuf.length} bytes, 8 PNG chunks) in ${elapsed}ms.`,
+    `[generate-icon] Generated build/icon.png (${pngBySize.get(1024).length} bytes), build/icon.icns (${icnsBuf.length} bytes, 8 PNG chunks), and opaque iPad/PWA icons (180, 192, 512) in ${elapsed}ms.`,
   )
 }
 

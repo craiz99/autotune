@@ -1,4 +1,5 @@
 import React, { useCallback, useMemo } from 'react'
+import { audioEngine } from '../../audio/audioEngine'
 import {
   getEffectiveNoteMask,
   getEffectivePitchParams,
@@ -11,12 +12,14 @@ import { useDawStore } from '../../store/dawStore'
 import { Dial, ScrubReadout } from './Dial'
 import { NoteStrip } from './NoteStrip'
 import { PitchContourCanvas } from './PitchContourCanvas'
-import type { ContourPlayheadMeta } from './PitchContourCanvas'
+import type { ContourPlayheadMeta, PitchViewportState } from './PitchContourCanvas'
 
 export interface PitchInspectorProps {
   track: Track
   isExpanded: boolean
   onToggleExpand: () => void
+  viewport: PitchViewportState
+  onViewportChange: React.Dispatch<React.SetStateAction<PitchViewportState>>
   liveNoteRef: React.MutableRefObject<HTMLSpanElement | null>
   liveCentsRef: React.MutableRefObject<HTMLSpanElement | null>
   pitchPlayheadRef: React.MutableRefObject<HTMLDivElement | null>
@@ -28,6 +31,8 @@ export const PitchInspector: React.FC<PitchInspectorProps> = ({
   track,
   isExpanded,
   onToggleExpand,
+  viewport,
+  onViewportChange,
   liveNoteRef,
   liveCentsRef,
   pitchPlayheadRef,
@@ -38,16 +43,19 @@ export const PitchInspector: React.FC<PitchInspectorProps> = ({
   const projectScale = useDawStore((s) => s.project.projectScale)
   const assets = useDawStore((s) => s.project.assets)
   const selectedClipId = useDawStore((s) => s.selectedClipId)
+  const lrCompareTrackId = useDawStore((s) => s.lrCompareTrackId)
   const isRecording = useDawStore((s) => s.isRecording)
   const isCountingIn = useDawStore((s) => s.isCountingIn)
   const updateTrackPitch = useDawStore((s) => s.updateTrackPitch)
   const toggleTrackPitchCustomNote = useDawStore((s) => s.toggleTrackPitchCustomNote)
   const resetClipNoteOverrides = useDawStore((s) => s.resetClipNoteOverrides)
+  const toggleLrCompare = useDawStore((s) => s.toggleLrCompare)
   const beginTransaction = useDawStore((s) => s.beginTransaction)
   const commitTransaction = useDawStore((s) => s.commitTransaction)
 
   const { pitch } = track
   const isBusyRecording = isRecording || isCountingIn
+  const isLrCompareActive = lrCompareTrackId === track.id
   const customNotesKey = pitch.customNotes.map((b) => (b ? '1' : '0')).join('')
   const effectiveMask = useMemo(
     () => getEffectiveNoteMask(projectKey, projectScale, pitch),
@@ -129,12 +137,14 @@ export const PitchInspector: React.FC<PitchInspectorProps> = ({
       aria-label="Pitch Correction"
       className="flex flex-col gap-2 min-w-0 h-full overflow-hidden"
     >
-      {/* Top Header Row — compact layout fits 1080px with OVERRIDE + RESET (N) + EXPAND */}
+      {/* Top Header Row — compact layout fits 1080px with OVERRIDE + L/R + RESET (N) + EXPAND */}
       <div className="flex items-center justify-between gap-1 min-w-0 shrink-0">
         <div className="flex items-center gap-1 min-w-0">
-          <span className="sw-section-label shrink-0" style={{ letterSpacing: '0.07em' }}>
-            01 / PITCH
-          </span>
+          {!isExpanded && (
+            <span className="sw-section-label shrink-0" style={{ letterSpacing: '0.07em' }}>
+              01 / PITCH
+            </span>
+          )}
 
           <button
             type="button"
@@ -182,7 +192,7 @@ export const PitchInspector: React.FC<PitchInspectorProps> = ({
           </div>
         </div>
 
-        {/* Right Controls: Per-track Scale Override + A/B Bypass + Note Reset & Editor Expand */}
+        {/* Right Controls: Per-track Scale Override + L/R Compare + A/B Bypass + Reset + Expand */}
         <div className="flex items-center gap-1 shrink-0">
           {pitch.mode === 'scale' && (
             <div className="flex items-center gap-1">
@@ -190,10 +200,19 @@ export const PitchInspector: React.FC<PitchInspectorProps> = ({
                 type="button"
                 data-testid="pitch-use-project-key"
                 aria-pressed={pitch.useProjectKey}
+                disabled={isBusyRecording}
                 title="Toggle between Project Key and per-track Key override"
                 onClick={(e) => {
                   e.currentTarget.blur()
-                  updateTrackPitch(track.id, { useProjectKey: !pitch.useProjectKey })
+                  if (pitch.useProjectKey) {
+                    updateTrackPitch(track.id, {
+                      useProjectKey: false,
+                      overrideKey: projectKey,
+                      overrideScale: projectScale,
+                    })
+                  } else {
+                    updateTrackPitch(track.id, { useProjectKey: true })
+                  }
                 }}
                 className={`sw-btn sw-btn--compact ${pitch.useProjectKey ? '' : 'sw-btn--active'}`}
                 style={{ padding: '0 5px', fontSize: '9px', letterSpacing: '0.05em' }}
@@ -206,17 +225,21 @@ export const PitchInspector: React.FC<PitchInspectorProps> = ({
                   <select
                     aria-label="Track pitch key override"
                     data-testid="pitch-override-key"
+                    disabled={isBusyRecording}
                     className="sw-select"
                     style={{
                       height: 22,
                       fontSize: '9px',
-                      padding: '0 14px 0 4px',
-                      backgroundPosition: 'right 4px center',
+                      padding: '0 13px 0 4px',
+                      backgroundPosition: 'right 3px center',
                     }}
                     value={pitch.overrideKey}
                     onChange={(e) => {
                       updateTrackPitch(track.id, {
                         overrideKey: Number(e.target.value) as NoteClass,
+                        mode: 'scale',
+                        bypassed: false,
+                        ...(pitch.strength === 0 ? { strength: 0.65 } : {}),
                       })
                       e.currentTarget.blur()
                     }}
@@ -230,18 +253,22 @@ export const PitchInspector: React.FC<PitchInspectorProps> = ({
                   <select
                     aria-label="Track scale override"
                     data-testid="pitch-override-scale"
+                    disabled={isBusyRecording}
                     className="sw-select"
                     style={{
                       height: 22,
                       fontSize: '9px',
-                      padding: '0 14px 0 4px',
-                      backgroundPosition: 'right 4px center',
-                      maxWidth: 70,
+                      padding: '0 13px 0 4px',
+                      backgroundPosition: 'right 3px center',
+                      maxWidth: isExpanded ? 96 : 64,
                     }}
                     value={pitch.overrideScale}
                     onChange={(e) => {
                       updateTrackPitch(track.id, {
                         overrideScale: e.target.value as ScaleId,
+                        mode: 'scale',
+                        bypassed: false,
+                        ...(pitch.strength === 0 ? { strength: 0.65 } : {}),
                       })
                       e.currentTarget.blur()
                     }}
@@ -259,6 +286,23 @@ export const PitchInspector: React.FC<PitchInspectorProps> = ({
 
           <button
             type="button"
+            data-testid="btn-lr-compare"
+            aria-pressed={isLrCompareActive}
+            disabled={isBusyRecording}
+            title="Live stereo comparison: Original vocal in Left speaker, Pitch-Corrected in Right speaker (live monitoring only)"
+            onClick={(e) => {
+              e.currentTarget.blur()
+              audioEngine.unlockAudioSync()
+              toggleLrCompare(track.id)
+            }}
+            className={`sw-btn sw-btn--compact ${isLrCompareActive ? 'sw-btn--danger-active' : ''}`}
+            style={{ padding: '0 5px', fontSize: '9px', letterSpacing: '0.05em' }}
+          >
+            {isExpanded ? 'L/R COMPARE' : 'L/R'}
+          </button>
+
+          <button
+            type="button"
             data-testid="pitch-bypass-btn"
             aria-pressed={pitch.bypassed}
             onClick={(e) => {
@@ -268,7 +312,7 @@ export const PitchInspector: React.FC<PitchInspectorProps> = ({
             className={`sw-btn sw-btn--compact ${pitch.bypassed ? 'sw-btn--active' : ''}`}
             style={{ padding: '0 5px', fontSize: '9px', letterSpacing: '0.05em' }}
           >
-            A/B BYPASS
+            {isExpanded ? 'A/B BYPASS' : 'BYPASS'}
           </button>
 
           {clipOverrideCount > 0 && (
@@ -299,7 +343,7 @@ export const PitchInspector: React.FC<PitchInspectorProps> = ({
             data-testid="btn-pitch-expand"
             aria-expanded={isExpanded}
             title={
-              isExpanded ? 'Compact pitch editor' : 'Expand pitch editor for detailed note editing'
+              isExpanded ? 'Compact pitch editor' : 'Expand pitch editor to full width with zoom'
             }
             onClick={(e) => {
               e.currentTarget.blur()
@@ -361,7 +405,7 @@ export const PitchInspector: React.FC<PitchInspectorProps> = ({
         />
       </div>
 
-      {/* Interactive Expandable Note-Target Pitch Editor */}
+      {/* Interactive Expandable Zoomable Note-Target Pitch Editor */}
       <PitchContourCanvas
         trackId={track.id}
         clip={inspectedClip}
@@ -371,6 +415,9 @@ export const PitchInspector: React.FC<PitchInspectorProps> = ({
         isProcessingActive={processingActive}
         isExpanded={isExpanded}
         isLockedForDrag={isLockedForDrag}
+        isLrCompareActive={isLrCompareActive}
+        viewport={viewport}
+        onViewportChange={onViewportChange}
         pitchPlayheadRef={pitchPlayheadRef}
         contourMetaRef={contourMetaRef}
         onScrubFrame={onScrubFrame}

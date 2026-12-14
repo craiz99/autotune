@@ -57,6 +57,7 @@ export const TopBar: React.FC<TopBarProps> = ({ timecodeRef, micMeterElsRef }) =
 
   const handlePlayPause = async (e: React.MouseEvent<HTMLButtonElement>) => {
     e.currentTarget.blur()
+    audioEngine.unlockAudioSync()
     if (isRecording || isCountingIn) {
       await audioEngine.stopRecording()
       return
@@ -85,6 +86,7 @@ export const TopBar: React.FC<TopBarProps> = ({ timecodeRef, micMeterElsRef }) =
 
   const handleRecord = async (e: React.MouseEvent<HTMLButtonElement>) => {
     e.currentTarget.blur()
+    audioEngine.unlockAudioSync()
     if (isRecording || isCountingIn) {
       await audioEngine.stopRecording()
     } else {
@@ -389,6 +391,8 @@ export const TopBar: React.FC<TopBarProps> = ({ timecodeRef, micMeterElsRef }) =
           <select
             aria-label="Project musical key"
             data-testid="select-project-key"
+            disabled={isBusyRecording}
+            title="Selecting a key automatically snaps vocal tracks to this scale"
             className="sw-select"
             style={{ height: 26, fontSize: '10px', padding: '0 17px 0 6px' }}
             value={projectKey}
@@ -407,6 +411,8 @@ export const TopBar: React.FC<TopBarProps> = ({ timecodeRef, micMeterElsRef }) =
           <select
             aria-label="Project musical scale"
             data-testid="select-project-scale"
+            disabled={isBusyRecording}
+            title="Selecting a scale automatically snaps vocal tracks to this scale"
             className="sw-select"
             style={{ height: 26, fontSize: '10px', padding: '0 17px 0 6px', maxWidth: 92 }}
             value={projectScale}
@@ -433,6 +439,7 @@ export const TopBar: React.FC<TopBarProps> = ({ timecodeRef, micMeterElsRef }) =
           aria-expanded={isMicPopoverOpen}
           onClick={(e) => {
             e.currentTarget.blur()
+            audioEngine.unlockAudioSync()
             setMicPopoverOpen(!isMicPopoverOpen)
           }}
           className={`sw-btn ${isMicPopoverOpen ? 'sw-btn--active' : ''}`}
@@ -453,6 +460,7 @@ export const TopBar: React.FC<TopBarProps> = ({ timecodeRef, micMeterElsRef }) =
           title="Load built-in synthetic vocal + backing pad demo session"
           onClick={(e) => {
             e.currentTarget.blur()
+            audioEngine.unlockAudioSync()
             void audioEngine.loadDemoSession()
           }}
           className="sw-btn"

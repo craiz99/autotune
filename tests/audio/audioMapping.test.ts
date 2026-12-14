@@ -288,6 +288,31 @@ describe('MicInputManager leases, 8ch capture, and mid-record guard', () => {
       Object.defineProperty(globalThis, 'navigator', { value: origNav, configurable: true })
     }
   })
+
+  it('does not falsely classify iPadOS Safari (MacIntel + touch) as Electron macOS TCC', () => {
+    const origNav = globalThis.navigator
+    Object.defineProperty(globalThis, 'navigator', {
+      value: {
+        platform: 'MacIntel',
+        maxTouchPoints: 5,
+        userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15',
+        mediaDevices: {
+          addEventListener: vi.fn(),
+          removeEventListener: vi.fn(),
+        },
+      },
+      configurable: true,
+    })
+
+    try {
+      const mgr = new MicInputManager()
+      expect(mgr.getDiagnostics().isMacOS).toBe(false)
+      expect(mgr.getDiagnostics().permissionStatus).toBe('granted')
+      mgr.dispose()
+    } finally {
+      Object.defineProperty(globalThis, 'navigator', { value: origNav, configurable: true })
+    }
+  })
 })
 
 describe('computeLatencyCompensation', () => {

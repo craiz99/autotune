@@ -533,6 +533,7 @@ export const Timeline: React.FC<TimelineProps> = ({
                 backgroundColor: 'var(--bg-canvas)',
                 borderColor: 'var(--border-hairline)',
                 cursor: isBusyRecording ? 'default' : 'ew-resize',
+                touchAction: 'none',
               }}
             >
               {Array.from({ length: barCount }, (_, barIdx) => {
@@ -597,6 +598,7 @@ export const Timeline: React.FC<TimelineProps> = ({
                   transform: `translate3d(${TIMELINE_LEAD_IN_PX}px, 0, 0)`,
                   willChange: 'transform',
                   cursor: isBusyRecording ? 'default' : 'grab',
+                  touchAction: 'none',
                 }}
               >
                 <svg

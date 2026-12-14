@@ -273,9 +273,10 @@ export function applyTdPsola(
   const sampleRate = analysis.sampleRate
   const hopSamples = analysis.hopSamples
   const marks = analysis.analysisMarks
-  const minPeriod = sampleRate / 1500
-  const maxPeriod = sampleRate / 50
-  const rmsHalfWin = Math.max(1, Math.round(0.01 * sampleRate)) // 20 ms total window
+  const minPeriod = sampleRate / 1800
+  const maxPeriod = sampleRate / 32
+  const baseRmsHalfWin = Math.max(1, Math.round(0.01 * sampleRate)) // >= 20 ms total window
+  const dcBlockCoeff = Math.exp((-2 * Math.PI * 25) / sampleRate)
 
   for (const seg of analysis.voicedSegments) {
     // Check whether this voiced segment actually has non-trivial pitch modification
@@ -326,6 +327,16 @@ export function applyTdPsola(
       return clamp(sampleRate / midiToHz(mOut), minPeriod, maxPeriod)
     }
 
+    let segMaxTargetPeriod = sampleRate / 200
+    for (let f = seg.startFrame; f <= seg.endFrame; f++) {
+      const mOut = contour.correctedMidi[f]
+      if (Number.isFinite(mOut)) {
+        const p = clamp(sampleRate / midiToHz(mOut), minPeriod, maxPeriod)
+        if (p > segMaxTargetPeriod) segMaxTargetPeriod = p
+      }
+    }
+    const rmsHalfWin = Math.max(baseRmsHalfWin, Math.ceil(1.25 * segMaxTargetPeriod))
+
     const localPeriodStart = Math.max(getRawPeriod(segStart), getTargetPeriod(segStart))
     const localPeriodEnd = Math.max(getRawPeriod(segEnd), getTargetPeriod(segEnd))
 
@@ -351,6 +362,7 @@ export function applyTdPsola(
     const a = marks.subarray(mLo, mHi)
 
     // Precompute local asymmetric radii R_left, R_right for each analysis mark in this segment
+    // (always single-epoch 0.6*Ta..1.4*Ta — widening on downshifts creates an octave spectral null)
     const rLeft = new Float64Array(numSegMarks)
     const rRight = new Float64Array(numSegMarks)
     for (let j = 0; j < numSegMarks; j++) {
@@ -429,6 +441,7 @@ export function applyTdPsola(
     // Overlap-add synthesis with linear crossfade between bracketing analysis grains a[j] and a[j+1]
     let jPtr = 0
     const lastBracket = numSegMarks - 2
+    let segHasLargeUpshift = false
     for (let k = 0; k < synthMarks.length; k++) {
       const sk = synthMarks[k]
 
@@ -448,6 +461,28 @@ export function applyTdPsola(
         alpha = span > 1e-6 ? clamp((sk - a[jPtr]) / span, 0, 1) : 0
       }
 
+      // On large upward shifts (T_s < 0.75 * T_a, > +5 st), smoothly cap grain half-width toward
+      // 1.05 * T_s to prevent adjacent overlapping grains from canceling the fundamental at +12 st.
+      // Normal shifts (<= +5 st, including all ±1.5 st vocal tuning) remain bit-identical.
+      const ts = getTargetPeriod(sk)
+      const ta = getRawPeriod(sk)
+      const ratio = ta > 1e-6 ? ts / ta : 1
+
+      let effL0 = rLeft[jPtr]
+      let effR0 = rRight[jPtr]
+      let effL1 = rLeft[jPtr + 1]
+      let effR1 = rRight[jPtr + 1]
+
+      if (ratio < 0.75) {
+        segHasLargeUpshift = true
+        const blend = clamp((0.75 - ratio) / 0.25, 0, 1)
+        const cap = Math.max(2, 1.05 * ts)
+        effL0 = effL0 + blend * (Math.min(effL0, cap) - effL0)
+        effR0 = effR0 + blend * (Math.min(effR0, cap) - effR0)
+        effL1 = effL1 + blend * (Math.min(effL1, cap) - effL1)
+        effR1 = effR1 + blend * (Math.min(effR1, cap) - effR1)
+      }
+
       accumulateGrain(
         channels,
         wetChannels,
@@ -457,8 +492,8 @@ export function applyTdPsola(
         segLen,
         a[jPtr],
         sk,
-        rLeft[jPtr],
-        rRight[jPtr],
+        effL0,
+        effR0,
         1 - alpha,
       )
       accumulateGrain(
@@ -470,13 +505,35 @@ export function applyTdPsola(
         segLen,
         a[jPtr + 1],
         sk,
-        rLeft[jPtr + 1],
-        rRight[jPtr + 1],
+        effL1,
+        effR1,
         alpha,
       )
     }
 
-    // Smooth stereo-linked 20ms local RMS energy matching: RMS_dry / (RMS_wet + eps) clamped [0.5, 2.0]
+    // Strip DC pedestal introduced by short-window upward grain capping before RMS matching
+    if (segHasLargeUpshift) {
+      const initMeanLen = Math.min(segLen, Math.max(1, Math.round(0.02 * sampleRate)))
+      for (let ch = 0; ch < numChannels; ch++) {
+        const wet = wetChannels[ch]
+        let sumInit = 0
+        for (let i = 0; i < initMeanLen; i++) {
+          const v = wet[i]
+          if (Number.isFinite(v)) sumInit += v
+        }
+        let xPrev = sumInit / initMeanLen
+        let yPrev = 0
+        for (let i = 0; i < segLen; i++) {
+          const x = wet[i]
+          const y = x - xPrev + dcBlockCoeff * yPrev
+          xPrev = x
+          yPrev = y
+          wet[i] = y
+        }
+      }
+    }
+
+    // Smooth stereo-linked adaptive local RMS energy matching: RMS_dry / (RMS_wet + eps) clamped [0.30, 2.8]
     // Evaluated at 32-sample control points (0.67 ms @ 48 kHz) with linear interpolation for high speed.
     const prefDry = new Float64Array(segLen + 1)
     const prefWet = new Float64Array(segLen + 1)
@@ -520,7 +577,7 @@ export function applyTdPsola(
       if (!Number.isFinite(dryE) || !Number.isFinite(wetE) || wetE <= 1e-14 || dryE < 0) return 1.0
       const g = Math.sqrt(dryE / (wetE + 1e-12))
       if (!Number.isFinite(g)) return 1.0
-      return g < 0.5 ? 0.5 : g > 2.0 ? 2.0 : g
+      return g < 0.3 ? 0.3 : g > 2.8 ? 2.8 : g
     }
 
     const fadeLen = Math.min(Math.round(sampleRate * 0.009), Math.floor(segLen / 3))

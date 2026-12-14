@@ -266,7 +266,7 @@ describe('pitchContour & added vibrato', () => {
     expect(natVibDuck).toBeLessThan(0.15)
   })
 
-  it('applies exact 0.0c linear correction up to ±6.0 st (including ±5.0 st) and smoothly saturates at ±7.5 st', () => {
+  it('applies exact 0.0c linear correction up to ±15.0 st (including ±12 st) and smoothly saturates at ±18.0 st', () => {
     const fs = 48000
     const hopSamples = 240
     const numFrames = 80
@@ -315,58 +315,74 @@ describe('pitchContour & added vibrato', () => {
     expect(errAt2StCents).toBeLessThan(1e-4)
     expect(Math.abs(detail2st.correctedMidi[40] - 62.0) * 100).toBeLessThan(1e-4)
 
-    // 2. +5.0 st and +6.0 st corrections: still on exact linear segment (0.0c error)
-    const detail5st = computePitchContourDetailed(
-      makeFlatAnalysis(57.0),
-      makeParams({ noteMask: maskD, strength: 1.0, glideMs: 10, vibratoPreserve: 0 }),
-    )
-    expect(Math.abs(detail5st.totalDelta[40] - 5.0) * 100).toBeLessThan(1e-4)
-
-    const detail6st = computePitchContourDetailed(
-      makeFlatAnalysis(56.0),
+    // 2. +12.0 st and ±15.0 st overrides: exact linear passthrough (0.0c error)
+    const detail12st = computePitchContourDetailed(
+      makeFlatAnalysis(60.0),
       makeParams({
         noteMask: maskD,
         strength: 1.0,
         glideMs: 10,
         vibratoPreserve: 0,
-        noteOverrides: [{ startSec: 0, endSec: 1.0, targetMidi: 62 }],
+        noteOverrides: [{ startSec: 0, endSec: 1.0, targetMidi: 72 }],
       }),
     )
-    expect(Math.abs(detail6st.totalDelta[40] - 6.0) * 100).toBeLessThan(1e-4)
+    expect(Math.abs(detail12st.totalDelta[40] - 12.0) * 100).toBeLessThan(1e-4)
 
-    // 3. Large +8.0 st override (56.0 -> 64.0):
-    //    enters smooth tanh shoulder, strictly < 7.5 st and > 7.0 st
-    const analysisPos = makeFlatAnalysis(56.0)
+    const detail15st = computePitchContourDetailed(
+      makeFlatAnalysis(48.0),
+      makeParams({
+        noteMask: maskD,
+        strength: 1.0,
+        glideMs: 10,
+        vibratoPreserve: 0,
+        noteOverrides: [{ startSec: 0, endSec: 1.0, targetMidi: 63 }],
+      }),
+    )
+    expect(Math.abs(detail15st.totalDelta[40] - 15.0) * 100).toBeLessThan(1e-4)
+
+    const detailNeg15st = computePitchContourDetailed(
+      makeFlatAnalysis(63.0),
+      makeParams({
+        noteMask: maskD,
+        strength: 1.0,
+        glideMs: 10,
+        vibratoPreserve: 0,
+        noteOverrides: [{ startSec: 0, endSec: 1.0, targetMidi: 48 }],
+      }),
+    )
+    expect(Math.abs(detailNeg15st.totalDelta[40] + 15.0) * 100).toBeLessThan(1e-4)
+
+    // 3. Extreme +20.0 st override (48.0 -> 68.0):
+    //    enters smooth tanh shoulder, strictly < 18.0 st and > 17.5 st
     const detailPosSat = computePitchContourDetailed(
-      analysisPos,
+      makeFlatAnalysis(48.0),
       makeParams({
         noteMask: maskD,
         strength: 1.0,
         glideMs: 10,
         vibratoPreserve: 0,
-        noteOverrides: [{ startSec: 0, endSec: 1.0, targetMidi: 64 }],
+        noteOverrides: [{ startSec: 0, endSec: 1.0, targetMidi: 68 }],
       }),
     )
-    const expectedPos = 6.0 + 1.5 * Math.tanh((8.0 - 6.0) / 1.5)
+    const expectedPos = 15.0 + 3.0 * Math.tanh((20.0 - 15.0) / 3.0)
     expect(Math.abs(detailPosSat.totalDelta[40] - expectedPos)).toBeLessThan(1e-4)
-    expect(detailPosSat.totalDelta[40]).toBeGreaterThan(7.0)
-    expect(detailPosSat.totalDelta[40]).toBeLessThan(7.5)
+    expect(detailPosSat.totalDelta[40]).toBeGreaterThan(17.5)
+    expect(detailPosSat.totalDelta[40]).toBeLessThan(18.0)
 
-    // 4. Symmetric -8.0 st override (68.0 -> 60.0): smooth negative shoulder, strictly > -7.5 st
-    const analysisNeg = makeFlatAnalysis(68.0)
+    // 4. Symmetric -20.0 st override (68.0 -> 48.0): smooth negative shoulder, strictly > -18.0 st
     const detailNegSat = computePitchContourDetailed(
-      analysisNeg,
+      makeFlatAnalysis(68.0),
       makeParams({
         noteMask: maskD,
         strength: 1.0,
         glideMs: 10,
         vibratoPreserve: 0,
-        noteOverrides: [{ startSec: 0, endSec: 1.0, targetMidi: 60 }],
+        noteOverrides: [{ startSec: 0, endSec: 1.0, targetMidi: 48 }],
       }),
     )
     expect(Math.abs(detailNegSat.totalDelta[40] + expectedPos)).toBeLessThan(1e-4)
-    expect(detailNegSat.totalDelta[40]).toBeLessThan(-7.0)
-    expect(detailNegSat.totalDelta[40]).toBeGreaterThan(-7.5)
+    expect(detailNegSat.totalDelta[40]).toBeLessThan(-17.5)
+    expect(detailNegSat.totalDelta[40]).toBeGreaterThan(-18.0)
   })
 
   it('lands manual note overrides within ±3c of targetMidi at strength = 0 and strength = 0.55 while preserving vibrato', () => {

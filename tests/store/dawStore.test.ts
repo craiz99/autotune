@@ -625,4 +625,120 @@ describe('dawStore', () => {
       { startSec: 1.512, endSec: 1.9, targetMidi: 65 },
     ])
   })
+
+  it('auto-snaps vocal tracks following project key to scale mode in 1 Undo step while preserving overrides, custom, disabled, and backing tracks', () => {
+    const store = useDawStore.getState()
+    const [lead, harmony] = store.project.tracks
+
+    // Add a custom-mask vocal track, a disabled spoken-word track, a track with useProjectKey=false, and a backing track
+    const customId = store.addTrack('vocal', '03 CUSTOM')!
+    const spokenId = store.addTrack('vocal', '04 SPOKEN')!
+    const overrideId = store.addTrack('vocal', '05 OVERRIDE')!
+    const backingAsset = makeAsset('backing-snap', 8, 'imported')
+    const backingRes = store.addImportedTrack(backingAsset, 0)!
+
+    // Put lead in 'chromatic' mode, bypassed=true, strength=0, with a manual noteOverride
+    const vocalAsset = makeAsset('vocal-snap', 4)
+    store.addClip(lead.id, makeClip('c-lead', vocalAsset.id, 0, 4), vocalAsset)
+    store.updateTrackPitch(lead.id, { mode: 'chromatic', bypassed: true, strength: 0 })
+    store.setTrackNoteOverride(lead.id, vocalAsset.id, { startSec: 0.5, endSec: 1.0, targetMidi: 69 })
+
+    // Harmony in 'chromatic' mode with strength=0.4 (should keep 0.4, snap to scale)
+    store.updateTrackPitch(harmony.id, { mode: 'chromatic', strength: 0.4 })
+
+    // Custom track
+    store.updateTrackPitch(customId, { mode: 'custom', strength: 0.8 })
+    // Spoken-word track (disabled)
+    store.updateTrackPitch(spokenId, { enabled: false, mode: 'chromatic', strength: 0 })
+    // Explicit override track
+    store.updateTrackPitch(overrideId, { useProjectKey: false, mode: 'chromatic', strength: 0.3 })
+
+    const pastBefore = useDawStore.getState().past.length
+
+    // Change project key to D (2) -> single atomic Undo step
+    useDawStore.getState().setProjectKey(2)
+
+    const after = useDawStore.getState()
+    expect(after.project.projectKey).toBe(2)
+    expect(after.past).toHaveLength(pastBefore + 1)
+
+    const leadAfter = after.project.tracks.find((t) => t.id === lead.id)!
+    expect(leadAfter.pitch.mode).toBe('scale')
+    expect(leadAfter.pitch.bypassed).toBe(false)
+    expect(leadAfter.pitch.strength).toBe(0.65) // bumped 0 -> 0.65
+    expect(leadAfter.noteOverrides?.[vocalAsset.id]).toEqual([
+      { startSec: 0.5, endSec: 1.0, targetMidi: 69 },
+    ])
+
+    const harmonyAfter = after.project.tracks.find((t) => t.id === harmony.id)!
+    expect(harmonyAfter.pitch.mode).toBe('scale')
+    expect(harmonyAfter.pitch.strength).toBe(0.4) // preserved non-zero strength
+
+    // Untouched tracks
+    expect(after.project.tracks.find((t) => t.id === customId)!.pitch.mode).toBe('custom')
+    expect(after.project.tracks.find((t) => t.id === spokenId)!.pitch.enabled).toBe(false)
+    expect(after.project.tracks.find((t) => t.id === spokenId)!.pitch.mode).toBe('chromatic')
+    expect(after.project.tracks.find((t) => t.id === overrideId)!.pitch.mode).toBe('chromatic')
+    expect(after.project.tracks.find((t) => t.id === backingRes.trackId)!.pitch.enabled).toBe(false)
+
+    // Single Undo restores project key AND prior track pitch settings atomically
+    expect(useDawStore.getState().undo()).toBe(true)
+    const undone = useDawStore.getState()
+    expect(undone.project.projectKey).toBe(0)
+    expect(undone.project.tracks.find((t) => t.id === lead.id)!.pitch.mode).toBe('chromatic')
+    expect(undone.project.tracks.find((t) => t.id === lead.id)!.pitch.bypassed).toBe(true)
+    expect(undone.project.tracks.find((t) => t.id === lead.id)!.pitch.strength).toBe(0)
+
+    // Blocked while recording
+    useDawStore.getState().setRecording(true)
+    useDawStore.getState().setProjectKey(5)
+    useDawStore.getState().setProjectScale('naturalMinor')
+    expect(useDawStore.getState().project.projectKey).toBe(0)
+    expect(useDawStore.getState().project.projectScale).toBe('major')
+    useDawStore.getState().setRecording(false)
+
+    // Changing projectScale also auto-snaps
+    useDawStore.getState().setProjectScale('naturalMinor')
+    expect(useDawStore.getState().project.projectScale).toBe('naturalMinor')
+    expect(useDawStore.getState().project.tracks.find((t) => t.id === lead.id)!.pitch.mode).toBe(
+      'scale',
+    )
+  })
+
+  it('manages lrCompareTrackId cleanly as non-undoable live monitoring state without affecting isTrackAudible', () => {
+    const [t1, t2] = useDawStore.getState().project.tracks
+    const pastBefore = useDawStore.getState().past.length
+
+    // Toggle on -> non-undoable, does not mutate project or affect pure isTrackAudible()
+    useDawStore.getState().toggleLrCompare(t1.id)
+    expect(useDawStore.getState().lrCompareTrackId).toBe(t1.id)
+    expect(useDawStore.getState().past).toHaveLength(pastBefore)
+    expect(isTrackAudible(useDawStore.getState().project.tracks, t2)).toBe(true)
+
+    // Switching tracks clears lrCompareTrackId
+    useDawStore.getState().selectTrack(t2.id)
+    expect(useDawStore.getState().lrCompareTrackId).toBeNull()
+
+    // Deleting compared track clears lrCompareTrackId
+    useDawStore.getState().toggleLrCompare(t2.id)
+    expect(useDawStore.getState().lrCompareTrackId).toBe(t2.id)
+    useDawStore.getState().deleteTrack(t2.id)
+    expect(useDawStore.getState().lrCompareTrackId).toBeNull()
+
+    // Blocked while recording & cleared when recording starts
+    useDawStore.getState().toggleLrCompare(t1.id)
+    expect(useDawStore.getState().lrCompareTrackId).toBe(t1.id)
+    useDawStore.getState().setRecording(true)
+    expect(useDawStore.getState().lrCompareTrackId).toBeNull()
+    useDawStore.getState().toggleLrCompare(t1.id)
+    expect(useDawStore.getState().lrCompareTrackId).toBeNull()
+    useDawStore.getState().setRecording(false)
+
+    // Cleared on newProject()
+    useDawStore.getState().toggleLrCompare(t1.id)
+    expect(useDawStore.getState().lrCompareTrackId).toBe(t1.id)
+    useDawStore.getState().newProject()
+    expect(useDawStore.getState().lrCompareTrackId).toBeNull()
+  })
 })
+

@@ -227,8 +227,8 @@ const UNVOICED_STATE = MAX_CANDIDATES
 
 /**
  * O(N log N) FFT-accelerated YIN pitch estimator with:
- * - Sample-rate-adaptive framing (5 ms hop, 65–1200 Hz F0 range) + 2x/4x anti-aliased decimation
- * - Zero-phase 60 Hz HPF + 2 kHz LPF pre-conditioning on analysis copy only
+ * - Sample-rate-adaptive framing (5 ms hop, 55–1200 Hz F0 range) + 2x/4x anti-aliased decimation
+ * - Zero-phase 50 Hz HPF + 2 kHz LPF pre-conditioning on analysis copy only
  * - Half-size Hermitian real-IFFT autocorrelation + zero per-frame allocations
  * - Parabolic interpolation on raw difference function d(tau)
  * - Schmitt-trigger voicing hysteresis + <20ms gap bridging + <15ms blip removal
@@ -269,7 +269,7 @@ export function analyzeYin(mono: Float32Array, sampleRate: number): YinAnalysisR
   const workFs = sampleRate / decim
   const hopWork = Math.max(1, Math.round(workFs * 0.005))
   const tauMin = Math.max(2, Math.floor(workFs / 1200))
-  const tauMax = Math.ceil(workFs / 65)
+  const tauMax = Math.ceil(workFs / 55)
   const wInt = tauMax
   const windowWork = wInt + tauMax
 
@@ -290,9 +290,9 @@ export function analyzeYin(mono: Float32Array, sampleRate: number): YinAnalysisR
     }
   }
 
-  // Pre-condition decimated analysis copy ONLY: zero-phase 60 Hz HPF + 2 kHz LPF
+  // Pre-condition decimated analysis copy ONLY: zero-phase 50 Hz HPF + 2 kHz LPF
   const padSamples = Math.max(8, Math.round(workFs * 0.02))
-  const hpf = applyZeroPhaseBiquad(workSignal, butterworthHighpassCoeffs(60, workFs), padSamples)
+  const hpf = applyZeroPhaseBiquad(workSignal, butterworthHighpassCoeffs(50, workFs), padSamples)
   const precond = applyZeroPhaseBiquad(hpf, butterworthLowpassCoeffs(2000, workFs), padSamples)
 
   const numFrames = Math.floor((workSignal.length - windowWork) / hopWork) + 1

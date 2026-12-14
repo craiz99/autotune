@@ -171,4 +171,30 @@ describe('macOS Swiss app icon assets (build/icon.png & build/icon.icns)', () =>
       expect(hdr?.colorType).toBe(6)
     }
   })
+
+  it('generates 100% opaque full-bleed iPad/PWA icons (180, 192, 512) with zero transparent corners', () => {
+    const pwaIcons = [
+      { relPath: 'src/renderer/public/apple-touch-icon.png', dim: 180 },
+      { relPath: 'src/renderer/public/icon-192.png', dim: 192 },
+      { relPath: 'src/renderer/public/icon-512.png', dim: 512 },
+    ]
+
+    for (const { relPath, dim } of pwaIcons) {
+      const fullPath = resolve(ROOT, relPath)
+      expect(existsSync(fullPath), `Missing ${relPath}`).toBe(true)
+      const png = readFileSync(fullPath)
+      const { width, height, rgba } = decodePngRGBA(png)
+      expect(width).toBe(dim)
+      expect(height).toBe(dim)
+
+      const alphaAt = (x: number, y: number) => rgba[(y * dim + x) * 4 + 3]
+      // All 4 corners and center must be strictly opaque (255) so iPadOS never fills black corners
+      expect(alphaAt(0, 0)).toBe(255)
+      expect(alphaAt(dim - 1, 0)).toBe(255)
+      expect(alphaAt(0, dim - 1)).toBe(255)
+      expect(alphaAt(dim - 1, dim - 1)).toBe(255)
+      expect(alphaAt(Math.floor(dim / 2), Math.floor(dim / 2))).toBe(255)
+    }
+  })
 })
+
