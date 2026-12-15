@@ -40,6 +40,7 @@ export interface DawStoreState {
   // Non-undoable UI / session state
   selectedTrackId: string | null
   selectedClipId: string | null
+  lrCompareTrackId: string | null
   zoomPxPerSec: number
   playheadSec: number
   isDirty: boolean
@@ -126,6 +127,8 @@ export interface DawStoreActions {
   // Non-undoable UI / session actions
   selectTrack: (trackId: string | null) => void
   selectClip: (trackId: string | null, clipId: string | null) => void
+  toggleLrCompare: (trackId: string) => void
+  setLrCompareTrackId: (trackId: string | null) => void
   setZoomPxPerSec: (pxPerSec: number) => void
   setPlayheadSec: (sec: number) => void
   setDirty: (dirty: boolean) => void
@@ -438,7 +441,12 @@ function sanitizeSelection(
   project: Project,
   selectedTrackId: string | null,
   selectedClipId: string | null,
-): { selectedTrackId: string | null; selectedClipId: string | null } {
+  lrCompareTrackId: string | null = null,
+): {
+  selectedTrackId: string | null
+  selectedClipId: string | null
+  lrCompareTrackId: string | null
+} {
   const track = project.tracks.find((t) => t.id === selectedTrackId)
   const nextTrackId = track ? track.id : (project.tracks[0]?.id ?? null)
 
@@ -452,7 +460,54 @@ function sanitizeSelection(
     }
   }
 
-  return { selectedTrackId: nextTrackId, selectedClipId: nextClipId }
+  const nextLrCompareTrackId =
+    lrCompareTrackId &&
+    lrCompareTrackId === nextTrackId &&
+    project.tracks.some((t) => t.id === lrCompareTrackId)
+      ? lrCompareTrackId
+      : null
+
+  return {
+    selectedTrackId: nextTrackId,
+    selectedClipId: nextClipId,
+    lrCompareTrackId: nextLrCompareTrackId,
+  }
+}
+
+function snapVocalTracksFollowingProjectKey(tracks: readonly Track[]): {
+  tracks: Track[]
+  changed: boolean
+} {
+  let changed = false
+  const nextTracks = tracks.map((track) => {
+    if (
+      track.kind !== 'vocal' ||
+      !track.pitch.enabled ||
+      !track.pitch.useProjectKey ||
+      track.pitch.mode === 'custom'
+    ) {
+      return track
+    }
+    const nextStrength = track.pitch.strength === 0 ? 0.65 : track.pitch.strength
+    if (
+      track.pitch.mode === 'scale' &&
+      !track.pitch.bypassed &&
+      track.pitch.strength === nextStrength
+    ) {
+      return track
+    }
+    changed = true
+    return {
+      ...track,
+      pitch: {
+        ...track.pitch,
+        mode: 'scale' as const,
+        bypassed: false,
+        strength: nextStrength,
+      },
+    }
+  })
+  return { tracks: changed ? nextTracks : (tracks as Track[]), changed }
 }
 
 function createInitialState(): DawStoreState {
@@ -466,6 +521,7 @@ function createInitialState(): DawStoreState {
     preTransactionDirty: false,
     selectedTrackId: project.tracks[0]?.id ?? null,
     selectedClipId: null,
+    lrCompareTrackId: null,
     zoomPxPerSec: 80,
     playheadSec: 0,
     isDirty: false,
@@ -537,11 +593,31 @@ export const useDawStore = create<DawStore>()((set, get) => {
     },
 
     setProjectKey(projectKey) {
-      applyProjectUpdate((p) => (p.projectKey === projectKey ? null : { ...p, projectKey }))
+      const s = get()
+      if (s.isRecording || s.isCountingIn) return
+      applyProjectUpdate((p) => {
+        const snapped = snapVocalTracksFollowingProjectKey(p.tracks)
+        if (p.projectKey === projectKey && !snapped.changed) return null
+        return {
+          ...p,
+          projectKey,
+          ...(snapped.changed ? { tracks: snapped.tracks } : {}),
+        }
+      })
     },
 
     setProjectScale(projectScale) {
-      applyProjectUpdate((p) => (p.projectScale === projectScale ? null : { ...p, projectScale }))
+      const s = get()
+      if (s.isRecording || s.isCountingIn) return
+      applyProjectUpdate((p) => {
+        const snapped = snapVocalTracksFollowingProjectKey(p.tracks)
+        if (p.projectScale === projectScale && !snapped.changed) return null
+        return {
+          ...p,
+          projectScale,
+          ...(snapped.changed ? { tracks: snapped.tracks } : {}),
+        }
+      })
     },
 
     setMetronomeEnabled(metronomeEnabled) {
@@ -584,7 +660,10 @@ export const useDawStore = create<DawStore>()((set, get) => {
             tracks: [...existingTracks, track],
           }
         },
-        () => (createdId ? { selectedTrackId: createdId, selectedClipId: null } : {}),
+        () =>
+          createdId
+            ? { selectedTrackId: createdId, selectedClipId: null, lrCompareTrackId: null }
+            : {},
       )
 
       return createdId
@@ -627,7 +706,11 @@ export const useDawStore = create<DawStore>()((set, get) => {
         },
         () =>
           result
-            ? { selectedTrackId: result.trackId, selectedClipId: result.clipId }
+            ? {
+                selectedTrackId: result.trackId,
+                selectedClipId: result.clipId,
+                lrCompareTrackId: null,
+              }
             : {},
       )
 
@@ -645,7 +728,12 @@ export const useDawStore = create<DawStore>()((set, get) => {
           return pruneUnusedAssets({ ...p, tracks: nextTracks })
         },
         (nextProject, state) =>
-          sanitizeSelection(nextProject, state.selectedTrackId, state.selectedClipId),
+          sanitizeSelection(
+            nextProject,
+            state.selectedTrackId,
+            state.selectedClipId,
+            state.lrCompareTrackId,
+          ),
       )
     },
 
@@ -1294,7 +1382,12 @@ export const useDawStore = create<DawStore>()((set, get) => {
           return pruneUnusedAssets({ ...p, tracks: nextTracks })
         },
         (nextProject, state) =>
-          sanitizeSelection(nextProject, state.selectedTrackId, state.selectedClipId),
+          sanitizeSelection(
+            nextProject,
+            state.selectedTrackId,
+            state.selectedClipId,
+            state.lrCompareTrackId,
+          ),
       )
     },
 
@@ -1330,6 +1423,7 @@ export const useDawStore = create<DawStore>()((set, get) => {
         preTransactionDirty: false,
         selectedTrackId: project.tracks[0]?.id ?? null,
         selectedClipId: null,
+        lrCompareTrackId: null,
         playheadSec: 0,
         isDirty: false,
         isPlaying: false,
@@ -1367,6 +1461,7 @@ export const useDawStore = create<DawStore>()((set, get) => {
         preTransactionDirty: false,
         selectedTrackId: cloned.tracks[0]?.id ?? null,
         selectedClipId: null,
+        lrCompareTrackId: null,
         playheadSec: 0,
         isDirty: false,
         isPlaying: false,
@@ -1425,7 +1520,12 @@ export const useDawStore = create<DawStore>()((set, get) => {
       const state = get()
       if (state.activeTransactionSnapshot === null) return
       const restored = state.activeTransactionSnapshot
-      const sel = sanitizeSelection(restored, state.selectedTrackId, state.selectedClipId)
+      const sel = sanitizeSelection(
+        restored,
+        state.selectedTrackId,
+        state.selectedClipId,
+        state.lrCompareTrackId,
+      )
       set({
         project: restored,
         activeTransactionSnapshot: null,
@@ -1451,7 +1551,12 @@ export const useDawStore = create<DawStore>()((set, get) => {
       const previous = state.past[state.past.length - 1]
       const nextPast = state.past.slice(0, -1)
       const currentSnapshot = cloneProject(state.project)
-      const sel = sanitizeSelection(previous, state.selectedTrackId, state.selectedClipId)
+      const sel = sanitizeSelection(
+        previous,
+        state.selectedTrackId,
+        state.selectedClipId,
+        state.lrCompareTrackId,
+      )
 
       set({
         project: previous,
@@ -1481,7 +1586,12 @@ export const useDawStore = create<DawStore>()((set, get) => {
       const next = state.future[0]
       const nextFuture = state.future.slice(1)
       const currentSnapshot = cloneProject(state.project)
-      const sel = sanitizeSelection(next, state.selectedTrackId, state.selectedClipId)
+      const sel = sanitizeSelection(
+        next,
+        state.selectedTrackId,
+        state.selectedClipId,
+        state.lrCompareTrackId,
+      )
 
       set({
         project: next,
@@ -1500,7 +1610,7 @@ export const useDawStore = create<DawStore>()((set, get) => {
     selectTrack(trackId) {
       set((state) => {
         if (trackId === null) {
-          return { selectedTrackId: null, selectedClipId: null }
+          return { selectedTrackId: null, selectedClipId: null, lrCompareTrackId: null }
         }
         const track = state.project.tracks.find((t) => t.id === trackId)
         if (!track) return {}
@@ -1510,6 +1620,7 @@ export const useDawStore = create<DawStore>()((set, get) => {
         return {
           selectedTrackId: trackId,
           selectedClipId: keepClip ? state.selectedClipId : null,
+          lrCompareTrackId: state.lrCompareTrackId === trackId ? trackId : null,
         }
       })
     },
@@ -1517,12 +1628,13 @@ export const useDawStore = create<DawStore>()((set, get) => {
     selectClip(trackId, clipId) {
       set((state) => {
         if (trackId === null) {
-          return { selectedTrackId: null, selectedClipId: null }
+          return { selectedTrackId: null, selectedClipId: null, lrCompareTrackId: null }
         }
         const track = state.project.tracks.find((t) => t.id === trackId)
         if (!track) return {}
+        const nextLr = state.lrCompareTrackId === trackId ? trackId : null
         if (clipId === null) {
-          return { selectedTrackId: trackId, selectedClipId: null }
+          return { selectedTrackId: trackId, selectedClipId: null, lrCompareTrackId: nextLr }
         }
         if (!track.clips.some((c) => c.id === clipId)) {
           return {}
@@ -1530,7 +1642,29 @@ export const useDawStore = create<DawStore>()((set, get) => {
         return {
           selectedTrackId: trackId,
           selectedClipId: clipId,
+          lrCompareTrackId: nextLr,
         }
+      })
+    },
+
+    toggleLrCompare(trackId) {
+      set((state) => {
+        if (state.isRecording || state.isCountingIn) return {}
+        if (!state.project.tracks.some((t) => t.id === trackId)) return {}
+        return {
+          lrCompareTrackId: state.lrCompareTrackId === trackId ? null : trackId,
+        }
+      })
+    },
+
+    setLrCompareTrackId(trackId) {
+      set((state) => {
+        if (trackId === null) {
+          return state.lrCompareTrackId === null ? {} : { lrCompareTrackId: null }
+        }
+        if (state.isRecording || state.isCountingIn) return {}
+        if (!state.project.tracks.some((t) => t.id === trackId)) return {}
+        return { lrCompareTrackId: trackId }
       })
     },
 
@@ -1551,11 +1685,17 @@ export const useDawStore = create<DawStore>()((set, get) => {
     },
 
     setRecording(isRecording) {
-      set({ isRecording })
+      set((state) => ({
+        isRecording,
+        ...(isRecording && state.lrCompareTrackId !== null ? { lrCompareTrackId: null } : {}),
+      }))
     },
 
     setCountingIn(isCountingIn) {
-      set({ isCountingIn })
+      set((state) => ({
+        isCountingIn,
+        ...(isCountingIn && state.lrCompareTrackId !== null ? { lrCompareTrackId: null } : {}),
+      }))
     },
 
     setPersistedAssetIds(ids) {

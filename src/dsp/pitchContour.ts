@@ -511,8 +511,8 @@ export function computePitchContourDetailed(
       }
     }
 
-    // 4. Combine correction + added vibrato with piecewise-linear ±6.0 st passthrough
-    //    and smooth C1 tanh shoulder asymptotically bounded to ±7.5 st
+    // 4. Combine correction + added vibrato with piecewise-linear ±15.0 st passthrough
+    //    and smooth C1 tanh shoulder asymptotically bounded to ±18.0 st
     for (let k = 0; k < len; k++) {
       if (valid[k] === 0) {
         totalDelta[s + k] = 0
@@ -522,9 +522,9 @@ export function computePitchContourDetailed(
       const rawTotal = segCorrDelta[k] + segVibDelta[k]
       const absTotal = Math.abs(rawTotal)
       const combined =
-        absTotal <= 6.0
+        absTotal <= 15.0
           ? rawTotal
-          : Math.sign(rawTotal) * (6.0 + 1.5 * Math.tanh((absTotal - 6.0) / 1.5))
+          : Math.sign(rawTotal) * (15.0 + 3.0 * Math.tanh((absTotal - 15.0) / 3.0))
       totalDelta[s + k] = combined
       correctedMidi[s + k] = mSeg[k] + combined
     }

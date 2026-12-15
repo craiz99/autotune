@@ -11,17 +11,37 @@ import type {
 import { useDawStore } from '../../store/dawStore'
 
 export const PITCH_LEFT_GUTTER = 38
+export const PITCH_LEFT_GUTTER_EXPANDED = 50
 export const PITCH_RIGHT_PAD = 8
 
 const TOP_PAD = 6
 const BOTTOM_PAD = 6
 const BOUNDARY_EPS = 1e-4
 const DRAG_DEADZONE_PX = 4
+const EDGE_SCROLL_ZONE_PX = 28
+const MIN_VOCAL_MIDI = 36 // C2
+const MAX_VOCAL_MIDI = 84 // C6
+const MAX_LINEAR_SHIFT_ST = 15
+const MIN_TIME_ZOOM = 1
+const MAX_TIME_ZOOM = 8
+const MIN_PITCH_ZOOM = 1
+const MAX_PITCH_ZOOM = 3
 const BLACK_KEY_CLASSES = new Set([1, 3, 6, 8, 10])
+
+export interface PitchViewportState {
+  timeZoom: number
+  timeOffsetSec: number
+  pitchZoom: number
+  pitchCenterMidi: number | null
+}
 
 export interface ContourPlayheadMeta {
   timelineStart: number
   duration: number
+  viewTimelineStart: number
+  viewDuration: number
+  leftGutter: number
+  rightPad: number
 }
 
 export interface PitchContourCanvasProps {
@@ -33,6 +53,9 @@ export interface PitchContourCanvasProps {
   isProcessingActive: boolean
   isExpanded: boolean
   isLockedForDrag: boolean
+  isLrCompareActive?: boolean
+  viewport: PitchViewportState
+  onViewportChange: React.Dispatch<React.SetStateAction<PitchViewportState>>
   pitchPlayheadRef: React.MutableRefObject<HTMLDivElement | null>
   contourMetaRef: React.MutableRefObject<ContourPlayheadMeta | null>
   onScrubFrame?: () => void
@@ -75,9 +98,12 @@ interface ActiveNoteDrag {
   noteIndex: number
   startX: number
   startY: number
+  lastClientY: number
+  lastLocalY: number
   initialMidi: number
   snappedMidi: number
   rowHeight: number
+  scrollAccumSt: number
   didDrag: boolean
 }
 
@@ -98,11 +124,14 @@ function readContourPalette(): ContourPalette {
   }
 }
 
-function formatMiniTick(sec: number, showDecimal: boolean): string {
+function formatMiniTick(sec: number, decimals: 0 | 1 | 2): string {
   const safe = Math.max(0, sec)
   const mins = Math.floor(safe / 60)
   const rem = safe - mins * 60
-  if (showDecimal) {
+  if (decimals === 2) {
+    return `${mins}:${rem < 10 ? '0' : ''}${rem.toFixed(2)}`
+  }
+  if (decimals === 1) {
     return `${mins}:${rem < 10 ? '0' : ''}${rem.toFixed(1)}`
   }
   return `${mins}:${String(Math.round(rem)).padStart(2, '0')}`
@@ -122,8 +151,8 @@ function getNoteKey(note: DetectedNoteEvent): string {
 function getNoteDragBounds(note: DetectedNoteEvent): { min: number; max: number } {
   const center = Math.round(note.meanRawMidi)
   return {
-    min: Math.max(24, center - 5),
-    max: Math.min(108, center + 5),
+    min: Math.max(MIN_VOCAL_MIDI, center - MAX_LINEAR_SHIFT_ST),
+    max: Math.min(MAX_VOCAL_MIDI, center + MAX_LINEAR_SHIFT_ST),
   }
 }
 
@@ -194,6 +223,9 @@ export const PitchContourCanvas: React.FC<PitchContourCanvasProps> = React.memo(
     isProcessingActive,
     isExpanded,
     isLockedForDrag,
+    isLrCompareActive = false,
+    viewport,
+    onViewportChange,
     pitchPlayheadRef,
     contourMetaRef,
     onScrubFrame,
@@ -204,6 +236,7 @@ export const PitchContourCanvas: React.FC<PitchContourCanvasProps> = React.memo(
     const hudRef = useRef<HTMLDivElement | null>(null)
     const liveRegionRef = useRef<HTMLSpanElement | null>(null)
     const miniRulerRef = useRef<HTMLDivElement | null>(null)
+    const hScrollTrackRef = useRef<HTMLDivElement | null>(null)
 
     // Cached palette & offscreen static layer (grid + piano ticks + waveform)
     const paletteRef = useRef<ContourPalette | null>(null)
@@ -222,11 +255,20 @@ export const PitchContourCanvas: React.FC<PitchContourCanvasProps> = React.memo(
       rowHeight: 12,
     })
     const redrawRafRef = useRef<number | null>(null)
+    const edgeScrollRafRef = useRef<number | null>(null)
+    const edgeScrollLastTsRef = useRef<number>(0)
     const miniScrubRef = useRef<{
       active: boolean
       pointerId: number
       lastSec: number
     }>({ active: false, pointerId: -1, lastSec: 0 })
+    const hScrollDragRef = useRef<{
+      active: boolean
+      pointerId: number
+      grabOffsetFrac: number
+    }>({ active: false, pointerId: -1, grabOffsetFrac: 0 })
+    const touchPointsRef = useRef<Map<number, { x: number; y: number }>>(new Map())
+    const pinchPrevRef = useRef<{ dist: number; midX: number; midY: number } | null>(null)
 
     const [pitchRev, setPitchRev] = useState(0)
     const [size, setSize] = useState<{ w: number; h: number }>({ w: 540, h: 84 })
@@ -234,6 +276,8 @@ export const PitchContourCanvas: React.FC<PitchContourCanvasProps> = React.memo(
     const isRecording = useDawStore((s) => s.isRecording)
     const isCountingIn = useDawStore((s) => s.isCountingIn)
     const isBusyRecording = isRecording || isCountingIn
+
+    const leftGutter = isExpanded ? PITCH_LEFT_GUTTER_EXPANDED : PITCH_LEFT_GUTTER
 
     // Cache CSS tokens once on mount
     useEffect(() => {
@@ -261,12 +305,34 @@ export const PitchContourCanvas: React.FC<PitchContourCanvasProps> = React.memo(
       return () => ro.disconnect()
     }, [])
 
-    // Keep contourMetaRef synced and immediately position pitchPlayheadRef on geometry/clip changes
+    const contour: PitchContourOutput | null = clip
+      ? audioEngine.getTrackPitchContour(trackId, clip.assetId)
+      : null
+    const isRendering = clip ? audioEngine.isAssetRendering(trackId, clip.assetId) : false
+
+    const winStart = clip ? clip.trimStart : 0
+    const winDur = clip ? Math.max(0.05, clip.duration) : 1
+    const winEnd = winStart + winDur
+
+    const timeZoom = clamp(viewport.timeZoom, MIN_TIME_ZOOM, MAX_TIME_ZOOM)
+    const pitchZoom = clamp(viewport.pitchZoom, MIN_PITCH_ZOOM, MAX_PITCH_ZOOM)
+    const viewDur = winDur / timeZoom
+    const maxTimeOffset = Math.max(0, winDur - viewDur)
+    const timeOffsetSec = clamp(viewport.timeOffsetSec, 0, maxTimeOffset)
+    const viewWinStart = winStart + timeOffsetSec
+    const viewWinEnd = viewWinStart + viewDur
+    const viewTimelineStart = clip ? clip.timelineStart + timeOffsetSec : 0
+
+    // Keep contourMetaRef synced and immediately position pitchPlayheadRef on geometry/clip/zoom changes
     useEffect(() => {
       if (clip) {
         contourMetaRef.current = {
           timelineStart: clip.timelineStart,
           duration: clip.duration,
+          viewTimelineStart,
+          viewDuration: viewDur,
+          leftGutter,
+          rightPad: PITCH_RIGHT_PAD,
         }
       } else {
         contourMetaRef.current = null
@@ -281,41 +347,38 @@ export const PitchContourCanvas: React.FC<PitchContourCanvasProps> = React.memo(
             ? t.playheadSec
             : store.playheadSec
         const parentW = playheadEl.parentElement?.clientWidth ?? size.w
-        const plotW = parentW - PITCH_LEFT_GUTTER - PITCH_RIGHT_PAD
+        const plotW = parentW - leftGutter - PITCH_RIGHT_PAD
         if (
           clip &&
           plotW > 10 &&
-          activeSec >= clip.timelineStart - BOUNDARY_EPS &&
-          activeSec <= clip.timelineStart + clip.duration + BOUNDARY_EPS
+          activeSec >= viewTimelineStart - BOUNDARY_EPS &&
+          activeSec <= viewTimelineStart + viewDur + BOUNDARY_EPS
         ) {
-          const frac = clamp(
-            (activeSec - clip.timelineStart) / Math.max(0.05, clip.duration),
-            0,
-            1,
-          )
-          const x = PITCH_LEFT_GUTTER + frac * plotW
+          const frac = clamp((activeSec - viewTimelineStart) / Math.max(0.02, viewDur), 0, 1)
+          const x = leftGutter + frac * plotW
           playheadEl.style.opacity = '1'
           playheadEl.style.transform = `translate3d(${x.toFixed(2)}px, 0, 0)`
         } else {
           playheadEl.style.opacity = '0'
         }
       }
-    }, [clip, clip?.timelineStart, clip?.duration, size.w, contourMetaRef, pitchPlayheadRef])
+    }, [
+      clip,
+      clip?.timelineStart,
+      clip?.duration,
+      viewTimelineStart,
+      viewDur,
+      leftGutter,
+      size.w,
+      contourMetaRef,
+      pitchPlayheadRef,
+    ])
 
     useEffect(() => {
       return () => {
         contourMetaRef.current = null
       }
     }, [contourMetaRef])
-
-    const contour: PitchContourOutput | null = clip
-      ? audioEngine.getTrackPitchContour(trackId, clip.assetId)
-      : null
-    const isRendering = clip ? audioEngine.isAssetRendering(trackId, clip.assetId) : false
-
-    const winStart = clip ? clip.trimStart : 0
-    const winDur = clip ? Math.max(0.05, clip.duration) : 1
-    const winEnd = winStart + winDur
 
     const canonicalOverrides = useMemo(
       () => canonicalizeNoteOverrides(assetNoteOverrides),
@@ -338,37 +401,36 @@ export const PitchContourCanvas: React.FC<PitchContourCanvasProps> = React.memo(
       return m.map((b) => (b ? '1' : '0')).join('')
     }, [contour, effectiveNoteMask])
 
-    // Compute mini scrub ruler ticks in song timeline time [clip.timelineStart, clip.timelineStart + clip.duration]
+    // Compute adaptive mini scrub ruler ticks across the zoomed view window
     const miniTicks = useMemo(() => {
       if (!clip) return []
-      const plotW = Math.max(10, size.w - PITCH_LEFT_GUTTER - PITCH_RIGHT_PAD)
-      const dur = Math.max(0.05, clip.duration)
-      const steps = [0.25, 0.5, 1, 2, 5, 10, 15, 30, 60]
+      const plotW = Math.max(10, size.w - leftGutter - PITCH_RIGHT_PAD)
+      const dur = Math.max(0.02, viewDur)
+      const steps = [0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10, 15, 30, 60]
       let step = steps[steps.length - 1]
       for (const candidate of steps) {
-        if ((candidate / dur) * plotW >= 54) {
+        if ((candidate / dur) * plotW >= 58) {
           step = candidate
           break
         }
       }
-      const showDecimal = step < 1
-      const firstTick = Math.ceil((clip.timelineStart - 1e-6) / step) * step
+      const decimals: 0 | 1 | 2 = step < 0.25 ? 2 : step < 1 ? 1 : 0
+      const firstTick = Math.ceil((viewTimelineStart - 1e-6) / step) * step
       const ticks: { sec: number; leftPct: number; label: string }[] = []
-      const endSec = clip.timelineStart + dur
+      const endSec = viewTimelineStart + dur
       for (let t = firstTick; t <= endSec + 1e-6; t += step) {
-        const frac = (t - clip.timelineStart) / dur
+        const frac = (t - viewTimelineStart) / dur
         if (frac < 0 || frac > 1) continue
-        // Avoid clipping timestamp label right against the right border
         const pxFromRight = (1 - frac) * plotW
-        if (pxFromRight < 26) continue
+        if (pxFromRight < 30) continue
         ticks.push({
           sec: t,
           leftPct: frac * 100,
-          label: formatMiniTick(t, showDecimal),
+          label: formatMiniTick(t, decimals),
         })
       }
       return ticks
-    }, [clip, size.w])
+    }, [clip, size.w, leftGutter, viewTimelineStart, viewDur])
 
     // Keep latest props/data in a ref so rAF redraws and imperative handlers never capture stale values
     const latestRef = useRef({
@@ -384,9 +446,19 @@ export const PitchContourCanvas: React.FC<PitchContourCanvasProps> = React.memo(
       isLockedForDrag,
       isBusyRecording,
       size,
+      leftGutter,
       winStart,
       winDur,
       winEnd,
+      viewWinStart,
+      viewDur,
+      viewWinEnd,
+      viewTimelineStart,
+      timeZoom,
+      timeOffsetSec,
+      pitchZoom,
+      pitchCenterMidi: viewport.pitchCenterMidi,
+      onViewportChange,
       onScrubFrame,
     })
     latestRef.current = {
@@ -402,9 +474,19 @@ export const PitchContourCanvas: React.FC<PitchContourCanvasProps> = React.memo(
       isLockedForDrag,
       isBusyRecording,
       size,
+      leftGutter,
       winStart,
       winDur,
       winEnd,
+      viewWinStart,
+      viewDur,
+      viewWinEnd,
+      viewTimelineStart,
+      timeZoom,
+      timeOffsetSec,
+      pitchZoom,
+      pitchCenterMidi: viewport.pitchCenterMidi,
+      onViewportChange,
       onScrubFrame,
     }
 
@@ -422,7 +504,12 @@ export const PitchContourCanvas: React.FC<PitchContourCanvasProps> = React.memo(
           hud.style.opacity = '0'
           return
         }
-        const { size: curSize, isLockedForDrag: locked, isBusyRecording: busy } = latestRef.current
+        const {
+          size: curSize,
+          leftGutter: curGutter,
+          isLockedForDrag: locked,
+          isBusyRecording: busy,
+        } = latestRef.current
         const sungText = formatSungLabel(note.meanRawMidi)
         let text: string
         if (locked) {
@@ -431,8 +518,10 @@ export const PitchContourCanvas: React.FC<PitchContourCanvasProps> = React.memo(
             : `SUNG: ${sungText} · ENABLE PITCH TO EDIT NOTES`
         } else if (activeDrag && activeDrag.didDrag) {
           const targetName = midiToNoteName(activeDrag.snappedMidi)
+          const diffSt = Math.round(activeDrag.snappedMidi - Math.round(note.meanRawMidi))
+          const diffStr = diffSt === 0 ? '0 st' : `${diffSt > 0 ? '+' : '\u2212'}${Math.abs(diffSt)} st`
           const suffix =
-            activeDrag.snappedMidi === note.autoTargetMidi ? ' · AUTO' : ' · CUSTOM'
+            activeDrag.snappedMidi === note.autoTargetMidi ? ' · AUTO' : ` (${diffStr})`
           text = `SUNG: ${sungText} → AIM: ${targetName}${suffix}`
         } else if (note.overrideMidi !== null) {
           text = `SUNG: ${sungText} → AIM: ${midiToNoteName(note.effectiveTargetMidi)} · CUSTOM`
@@ -446,8 +535,8 @@ export const PitchContourCanvas: React.FC<PitchContourCanvasProps> = React.memo(
         const hudH = Math.max(hud.offsetHeight, 18)
         const clampedX = clamp(
           anchorX - hudW * 0.5,
-          PITCH_LEFT_GUTTER + 4,
-          Math.max(PITCH_LEFT_GUTTER + 4, curSize.w - hudW - 4),
+          curGutter + 4,
+          Math.max(curGutter + 4, curSize.w - hudW - 4),
         )
         const preferAbove = anchorTopY - hudH - 5
         const topY =
@@ -478,9 +567,14 @@ export const PitchContourCanvas: React.FC<PitchContourCanvasProps> = React.memo(
         isProcessingActive: curActive,
         isExpanded: curExpanded,
         size: curSize,
+        leftGutter: curGutter,
         winStart: curWinStart,
-        winDur: curWinDur,
         winEnd: curWinEnd,
+        viewWinStart: curViewStart,
+        viewDur: curViewDur,
+        viewWinEnd: curViewEnd,
+        pitchZoom: curPitchZoom,
+        pitchCenterMidi: curPitchCenter,
       } = latestRef.current
 
       const dpr = Math.min(window.devicePixelRatio || 1, 2)
@@ -498,12 +592,12 @@ export const PitchContourCanvas: React.FC<PitchContourCanvasProps> = React.memo(
 
       const W = curSize.w
       const H = curSize.h
-      const plotX = PITCH_LEFT_GUTTER
-      const plotW = Math.max(10, W - PITCH_LEFT_GUTTER - PITCH_RIGHT_PAD)
+      const plotX = curGutter
+      const plotW = Math.max(10, W - curGutter - PITCH_RIGHT_PAD)
       const plotY = TOP_PAD
       const plotH = Math.max(10, H - TOP_PAD - BOTTOM_PAD)
 
-      // Determine semitone range (frozen during active vertical drag)
+      // Determine semitone range (frozen/auto-scrolled during active vertical drag)
       let minMidi = 60
       let maxMidi = 67
       if (frozenRangeRef.current) {
@@ -553,13 +647,21 @@ export const PitchContourCanvas: React.FC<PitchContourCanvasProps> = React.memo(
           const pad = curExpanded ? 2 : 1
           minMidi = Math.floor(lo) - pad
           maxMidi = Math.ceil(hi) + pad
-          const minSpan = curExpanded ? 9 : 6
+          const minSpan = curExpanded ? 11 : 6
           if (maxMidi - minMidi < minSpan) {
             const mid = Math.round((minMidi + maxMidi) / 2)
             const half = Math.ceil(minSpan / 2)
             minMidi = mid - half
             maxMidi = mid + half
           }
+        }
+
+        if (curPitchZoom > 1.001) {
+          const autoSpan = Math.max(4, maxMidi - minMidi)
+          const zoomedSpan = Math.max(4, Math.round(autoSpan / curPitchZoom))
+          const center = curPitchCenter ?? 0.5 * (minMidi + maxMidi)
+          minMidi = Math.round(clamp(center - zoomedSpan * 0.5, 34, 86 - zoomedSpan))
+          maxMidi = minMidi + zoomedSpan
         }
       }
 
@@ -571,14 +673,14 @@ export const PitchContourCanvas: React.FC<PitchContourCanvasProps> = React.memo(
         const frac = (maxMidi - midi) / semitoneSpan
         return plotY + frac * plotH
       }
-      const timeToX = (t: number): number => plotX + ((t - curWinStart) / curWinDur) * plotW
+      const timeToX = (t: number): number => plotX + ((t - curViewStart) / curViewDur) * plotW
 
-      // 1. Offscreen cached static grid + piano-key micro-ticks + waveform silhouette
+      // 1. Offscreen cached static grid + piano-roll gutter + high-res 600-bin waveform silhouette
       const peaks =
         curClip && curAsset && curAsset.duration > 0
-          ? audioEngine.getWaveformPeaks(curClip.assetId, 160)
+          ? audioEngine.getWaveformPeaks(curClip.assetId, 600)
           : null
-      const staticKey = `${W}x${H}@${dpr}|${minMidi}:${maxMidi}|${curMaskKey}|${curClip?.assetId ?? ''}|${curWinStart.toFixed(3)}:${curWinDur.toFixed(3)}|${curAsset?.duration ?? 0}|${peaks ? peaks.length : 0}`
+      const staticKey = `${W}x${H}@${dpr}|${curGutter}|${minMidi.toFixed(2)}:${maxMidi.toFixed(2)}|${curMaskKey}|${curClip?.assetId ?? ''}|${curViewStart.toFixed(4)}:${curViewDur.toFixed(4)}|${curAsset?.duration ?? 0}|${peaks ? peaks.length : 0}`
       if (!staticCanvasRef.current || staticKeyRef.current !== staticKey) {
         const off = staticCanvasRef.current ?? document.createElement('canvas')
         off.width = targetW
@@ -599,7 +701,10 @@ export const PitchContourCanvas: React.FC<PitchContourCanvasProps> = React.memo(
           sctx.textAlign = 'right'
           let lastLabelY = Number.POSITIVE_INFINITY
 
-          for (let m = minMidi; m <= maxMidi; m++) {
+          const mStart = Math.floor(minMidi)
+          const mEnd = Math.ceil(maxMidi)
+
+          for (let m = mStart; m <= mEnd; m++) {
             const y = midiToY(m)
             const pc = ((m % 12) + 12) % 12
             const allowed = Boolean(mask[pc])
@@ -615,31 +720,49 @@ export const PitchContourCanvas: React.FC<PitchContourCanvasProps> = React.memo(
               sctx.fillRect(plotX, laneTop, plotW, laneH)
             }
 
-            // Subtle piano-key micro-ticks on left edge of gutter
+            // Crisp piano-key micro-bars on left edge of gutter
             if (laneH > 0) {
+              const keyBarW = curExpanded ? 8 : 4.5
               if (isBlackKey) {
-                sctx.fillStyle = 'rgba(20, 20, 19, 0.34)'
-                sctx.fillRect(0, laneTop + 0.5, 4.5, Math.max(1, laneH - 1))
+                sctx.fillStyle = curExpanded
+                  ? 'rgba(20, 20, 19, 0.58)'
+                  : 'rgba(20, 20, 19, 0.34)'
+                sctx.fillRect(0, laneTop + 0.5, keyBarW, Math.max(1, laneH - 1))
               } else {
-                sctx.fillStyle = pc === 0 ? 'rgba(20, 20, 19, 0.14)' : 'rgba(20, 20, 19, 0.05)'
-                sctx.fillRect(0, laneTop + 0.5, 3, Math.max(1, laneH - 1))
+                sctx.fillStyle =
+                  pc === 0
+                    ? 'rgba(217, 43, 43, 0.24)'
+                    : 'rgba(20, 20, 19, 0.06)'
+                sctx.fillRect(0, laneTop + 0.5, curExpanded ? 5 : 3, Math.max(1, laneH - 1))
               }
             }
 
-            // Horizontal semitone hairline
-            sctx.strokeStyle = allowed ? palette.gridIn : palette.gridOut
-            sctx.lineWidth = 1
-            sctx.beginPath()
-            sctx.moveTo(plotX, Math.round(y) + 0.5)
-            sctx.lineTo(plotX + plotW, Math.round(y) + 0.5)
-            sctx.stroke()
+            // Horizontal semitone hairline (subtle octave emphasis on C)
+            if (y >= plotY - 1 && y <= plotY + plotH + 1) {
+              sctx.strokeStyle =
+                pc === 0 && allowed
+                  ? palette.borderHairline
+                  : allowed
+                    ? palette.gridIn
+                    : palette.gridOut
+              sctx.lineWidth = 1
+              sctx.beginPath()
+              sctx.moveTo(plotX, Math.round(y) + 0.5)
+              sctx.lineTo(plotX + plotW, Math.round(y) + 0.5)
+              sctx.stroke()
+            }
 
-            const isStepLabel = (m - minMidi) % labelStep === 0
-            const isTopLabel = m === maxMidi
-            if (isStepLabel || (isTopLabel && Math.abs(lastLabelY - y) >= 11)) {
-              sctx.font = `${allowed ? 600 : 400} 8.5px 'SF Mono', 'JetBrains Mono', ui-monospace, monospace`
+            const isStepLabel = (m - mStart) % labelStep === 0
+            const isTopLabel = m === mEnd
+            if (
+              y >= plotY - 2 &&
+              y <= plotY + plotH + 2 &&
+              (isStepLabel || (isTopLabel && Math.abs(lastLabelY - y) >= 11))
+            ) {
+              const fontSize = curExpanded ? 9 : 8.5
+              sctx.font = `${allowed ? 600 : 400} ${fontSize}px 'SF Mono', 'JetBrains Mono', ui-monospace, monospace`
               sctx.fillStyle = allowed ? palette.inkSecondary : palette.inkMuted
-              sctx.fillText(midiToNoteName(m), PITCH_LEFT_GUTTER - 5, y)
+              sctx.fillText(midiToNoteName(m), curGutter - 5, y)
               lastLabelY = y
             }
           }
@@ -648,18 +771,18 @@ export const PitchContourCanvas: React.FC<PitchContourCanvasProps> = React.memo(
           sctx.strokeStyle = palette.borderHairline
           sctx.lineWidth = 1
           sctx.beginPath()
-          sctx.moveTo(PITCH_LEFT_GUTTER + 0.5, 0)
-          sctx.lineTo(PITCH_LEFT_GUTTER + 0.5, H)
+          sctx.moveTo(curGutter + 0.5, 0)
+          sctx.lineTo(curGutter + 0.5, H)
           sctx.stroke()
 
-          // Subtle background waveform silhouette
+          // Subtle background waveform silhouette synced to zoomed view window
           if (curAsset && curAsset.duration > 0 && peaks && peaks.length > 0) {
-            const startRatio = clamp(curWinStart / curAsset.duration, 0, 1)
-            const endRatio = clamp(curWinEnd / curAsset.duration, startRatio, 1)
+            const startRatio = clamp(curViewStart / curAsset.duration, 0, 1)
+            const endRatio = clamp(curViewEnd / curAsset.duration, startRatio, 1)
             const midY = plotY + plotH * 0.5
             const maxAmp = plotH * 0.38
             sctx.fillStyle = 'rgba(20, 20, 19, 0.055)'
-            const barCount = Math.min(140, Math.max(24, Math.floor(plotW / 3)))
+            const barCount = Math.min(280, Math.max(24, Math.floor(plotW / 3)))
             const barW = plotW / barCount
             for (let b = 0; b < barCount; b++) {
               const frac = startRatio + ((b + 0.5) / barCount) * (endRatio - startRatio)
@@ -686,12 +809,14 @@ export const PitchContourCanvas: React.FC<PitchContourCanvasProps> = React.memo(
       }
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
 
-      // 2. Build & render Note Target Blocks
+      // 2. Build & render visible Note Target Blocks (off-screen notes culled before hit-box push)
       const geoms: NoteGeometry[] = []
       const activeDrag = dragRef.current
       const hoveredKey = hoveredNoteKeyRef.current
       const focusedIdx = focusedNoteIdxRef.current
-      const blockHalfH = Math.max(3.5, Math.min(rowHeight * 0.38, 12))
+      const blockHalfH = Math.max(3.5, Math.min(rowHeight * 0.4, 14))
+      const minHitW = curExpanded ? 22 : 12
+      const minHitH = curExpanded ? 28 : 14
 
       ctx.save()
       ctx.beginPath()
@@ -700,12 +825,16 @@ export const PitchContourCanvas: React.FC<PitchContourCanvasProps> = React.memo(
 
       for (let i = 0; i < curNotes.length; i++) {
         const note = curNotes[i]
+        // Cull notes completely outside the zoomed horizontal viewport
+        if (note.endSec <= curViewStart || note.startSec >= curViewEnd) continue
+
         const key = getNoteKey(note)
-        const rawX0 = timeToX(Math.max(curWinStart, note.startSec))
-        const rawX1 = timeToX(Math.min(curWinEnd, note.endSec))
+        const rawX0 = timeToX(Math.max(curViewStart, note.startSec))
+        const rawX1 = timeToX(Math.min(curViewEnd, note.endSec))
         const x0 = clamp(rawX0, plotX, plotX + plotW)
         const x1 = clamp(Math.max(rawX0 + 4, rawX1), plotX, plotX + plotW)
         const blockW = x1 - x0
+        if (blockW <= 0.5) continue
 
         const isBeingDragged = Boolean(activeDrag && activeDrag.didDrag && activeDrag.noteKey === key)
         const displayMidi =
@@ -718,8 +847,11 @@ export const PitchContourCanvas: React.FC<PitchContourCanvasProps> = React.memo(
         const yTop = yCenter - blockHalfH
         const yBottom = yCenter + blockHalfH
 
-        const padX = Math.max(0, (12 - blockW) * 0.5)
-        const padY = Math.max(0, (14 - blockHalfH * 2) * 0.5)
+        // Also cull blocks completely off-screen vertically (unless actively dragged)
+        if (!isBeingDragged && (yBottom < plotY - 20 || yTop > plotY + plotH + 20)) continue
+
+        const padX = Math.max(0, (minHitW - blockW) * 0.5)
+        const padY = Math.max(0, (minHitH - blockHalfH * 2) * 0.5)
         geoms.push({
           index: i,
           key,
@@ -801,7 +933,7 @@ export const PitchContourCanvas: React.FC<PitchContourCanvasProps> = React.memo(
 
           for (let i = 0; i < frameCentersSec.length; i++) {
             const t = frameCentersSec[i]
-            if (t < curWinStart - 0.03 || t > curWinEnd + 0.03) {
+            if (t < curViewStart - 0.03 || t > curViewEnd + 0.03) {
               if (inStroke) {
                 ctx.stroke()
                 inStroke = false
@@ -838,19 +970,19 @@ export const PitchContourCanvas: React.FC<PitchContourCanvasProps> = React.memo(
           }
         }
 
-        drawCurve(rawMidi, palette.rawLine, 1.25, [3, 3])
+        drawCurve(rawMidi, palette.rawLine, curExpanded ? 1.4 : 1.25, [3, 3])
         const correctedColor = curActive ? palette.accentRed : palette.inkMuted
-        drawCurve(correctedMidi, correctedColor, 1.85, [])
+        drawCurve(correctedMidi, correctedColor, curExpanded ? 2.1 : 1.85, [])
         ctx.setLineDash([])
       }
 
       // 3.5. Render note labels IN FRONT of curves inside crisp translucent pills
       if (rowHeight >= 11) {
         ctx.save()
-        ctx.font = `700 8.5px 'SF Mono', 'JetBrains Mono', ui-monospace, monospace`
+        ctx.font = `700 ${curExpanded ? 9 : 8.5}px 'SF Mono', 'JetBrains Mono', ui-monospace, monospace`
         ctx.textBaseline = 'middle'
         ctx.textAlign = 'left'
-        const pillH = 11
+        const pillH = curExpanded ? 13 : 11
         const pillPadX = 3
         for (const g of geoms) {
           const blockW = g.x1 - g.x0
@@ -872,7 +1004,7 @@ export const PitchContourCanvas: React.FC<PitchContourCanvasProps> = React.memo(
                 )
           const pillY = centerY - pillH * 0.5
 
-          ctx.fillStyle = 'rgba(255, 255, 255, 0.90)'
+          ctx.fillStyle = 'rgba(255, 255, 255, 0.92)'
           ctx.fillRect(pillX, pillY, pillW, pillH)
           ctx.strokeStyle = g.isOverridden
             ? 'rgba(217, 43, 43, 0.35)'
@@ -920,9 +1052,13 @@ export const PitchContourCanvas: React.FC<PitchContourCanvasProps> = React.memo(
         } else {
           updateHudDom(null, 0, 0, 0, null)
         }
-      } else if (focusedIdx !== null && geoms[focusedIdx]) {
-        const g = geoms[focusedIdx]
-        updateHudDom(g.note, (g.x0 + g.x1) * 0.5, g.yTop, g.yBottom, null)
+      } else if (focusedIdx !== null) {
+        const g = geoms.find((item) => item.index === focusedIdx)
+        if (g) {
+          updateHudDom(g.note, (g.x0 + g.x1) * 0.5, g.yTop, g.yBottom, null)
+        } else {
+          updateHudDom(null, 0, 0, 0, null)
+        }
       } else {
         updateHudDom(null, 0, 0, 0, null)
       }
@@ -935,6 +1071,77 @@ export const PitchContourCanvas: React.FC<PitchContourCanvasProps> = React.memo(
         drawCanvas()
       })
     }, [drawCanvas])
+
+    const stopEdgeAutoScroll = useCallback(() => {
+      if (edgeScrollRafRef.current !== null) {
+        cancelAnimationFrame(edgeScrollRafRef.current)
+        edgeScrollRafRef.current = null
+      }
+      edgeScrollLastTsRef.current = 0
+    }, [])
+
+    const startEdgeAutoScrollIfNeeded = useCallback(() => {
+      if (edgeScrollRafRef.current !== null) return
+      const tick = (now: number) => {
+        edgeScrollRafRef.current = null
+        const drag = dragRef.current
+        const frozen = frozenRangeRef.current
+        if (!drag || !drag.didDrag || !frozen) {
+          edgeScrollLastTsRef.current = 0
+          return
+        }
+
+        const plotH = Math.max(10, latestRef.current.size.h - TOP_PAD - BOTTOM_PAD)
+        const topEdgeDist = drag.lastLocalY - TOP_PAD
+        const bottomEdgeDist = TOP_PAD + plotH - drag.lastLocalY
+
+        let dir = 0
+        let intensity = 0
+        if (topEdgeDist < EDGE_SCROLL_ZONE_PX) {
+          dir = 1 // scroll upward in MIDI
+          intensity = clamp(1 - Math.max(0, topEdgeDist) / EDGE_SCROLL_ZONE_PX, 0.15, 1)
+        } else if (bottomEdgeDist < EDGE_SCROLL_ZONE_PX) {
+          dir = -1 // scroll downward in MIDI
+          intensity = clamp(1 - Math.max(0, bottomEdgeDist) / EDGE_SCROLL_ZONE_PX, 0.15, 1)
+        }
+
+        if (dir === 0) {
+          edgeScrollLastTsRef.current = 0
+          return
+        }
+
+        const prevTs = edgeScrollLastTsRef.current || now
+        edgeScrollLastTsRef.current = now
+        const dtSec = Math.min(0.05, Math.max(0.004, (now - prevTs) / 1000))
+        const speedStPerSec = 3 + 15 * intensity
+        const span = frozen.maxMidi - frozen.minMidi
+        const bounds = getNoteDragBounds(drag.note)
+        const minAllowedFloor = Math.max(34, bounds.min - 2)
+        const maxAllowedCeil = Math.min(86, bounds.max + 2)
+
+        const rawShift = dir * speedStPerSec * dtSec
+        const nextMin = clamp(frozen.minMidi + rawShift, minAllowedFloor, Math.max(minAllowedFloor, maxAllowedCeil - span))
+        const actualShift = nextMin - frozen.minMidi
+        if (Math.abs(actualShift) > 1e-5) {
+          frozen.minMidi = nextMin
+          frozen.maxMidi = nextMin + span
+          drag.scrollAccumSt += actualShift
+
+          const dyPx = drag.lastClientY - drag.startY
+          const deltaSt = -dyPx / drag.rowHeight + drag.scrollAccumSt
+          const nextMidi = clamp(Math.round(drag.initialMidi + deltaSt), bounds.min, bounds.max)
+          if (nextMidi !== drag.snappedMidi) {
+            drag.snappedMidi = nextMidi
+            audioEngine.auditionPitchMidi(nextMidi)
+          }
+          scheduleRedraw()
+        }
+
+        edgeScrollRafRef.current = requestAnimationFrame(tick)
+      }
+
+      edgeScrollRafRef.current = requestAnimationFrame(tick)
+    }, [scheduleRedraw])
 
     useEffect(() => {
       drawCanvas()
@@ -951,6 +1158,10 @@ export const PitchContourCanvas: React.FC<PitchContourCanvasProps> = React.memo(
       isBusyRecording,
       size,
       pitchRev,
+      timeZoom,
+      timeOffsetSec,
+      pitchZoom,
+      viewport.pitchCenterMidi,
     ])
 
     useEffect(() => {
@@ -959,10 +1170,102 @@ export const PitchContourCanvas: React.FC<PitchContourCanvasProps> = React.memo(
           cancelAnimationFrame(redrawRafRef.current)
           redrawRafRef.current = null
         }
+        stopEdgeAutoScroll()
       }
+    }, [stopEdgeAutoScroll])
+
+    // Native non-passive wheel listener for trackpad pinch-to-zoom (Ctrl/Cmd+Wheel) & scroll panning
+    useEffect(() => {
+      const canvas = canvasRef.current
+      if (!canvas) return
+
+      const onWheel = (e: WheelEvent) => {
+        const cur = latestRef.current
+        if (!cur.clip) return
+
+        const isZoomGesture = e.ctrlKey || e.metaKey
+        const isHorizontalPan =
+          !isZoomGesture &&
+          cur.timeZoom > 1.001 &&
+          (Math.abs(e.deltaX) > Math.abs(e.deltaY) || e.shiftKey)
+        const isVerticalPan = !isZoomGesture && !isHorizontalPan && cur.pitchZoom > 1.001
+
+        if (!isZoomGesture && !isHorizontalPan && !isVerticalPan) return
+        e.preventDefault()
+
+        const rect = canvas.getBoundingClientRect()
+        const plotW = Math.max(10, rect.width - cur.leftGutter - PITCH_RIGHT_PAD)
+        const anchorFrac = clamp((e.clientX - rect.left - cur.leftGutter) / plotW, 0, 1)
+
+        if (isZoomGesture) {
+          const factor = Math.exp(-e.deltaY * 0.008)
+          if (e.altKey) {
+            cur.onViewportChange((prev) => {
+              const nextPitchZoom = clamp(
+                Number((prev.pitchZoom * factor).toFixed(3)),
+                MIN_PITCH_ZOOM,
+                MAX_PITCH_ZOOM,
+              )
+              const curRange = rangeRef.current
+              const nextCenter =
+                nextPitchZoom <= 1.01
+                  ? null
+                  : (prev.pitchCenterMidi ?? 0.5 * (curRange.minMidi + curRange.maxMidi))
+              return { ...prev, pitchZoom: nextPitchZoom, pitchCenterMidi: nextCenter }
+            })
+          } else {
+            cur.onViewportChange((prev) => {
+              const oldZoom = clamp(prev.timeZoom, MIN_TIME_ZOOM, MAX_TIME_ZOOM)
+              const nextZoom = clamp(
+                Number((oldZoom * factor).toFixed(3)),
+                MIN_TIME_ZOOM,
+                MAX_TIME_ZOOM,
+              )
+              const oldViewDur = cur.winDur / oldZoom
+              const nextViewDur = cur.winDur / nextZoom
+              const anchorRelSec = prev.timeOffsetSec + anchorFrac * oldViewDur
+              const nextOffset = clamp(
+                anchorRelSec - anchorFrac * nextViewDur,
+                0,
+                Math.max(0, cur.winDur - nextViewDur),
+              )
+              return { ...prev, timeZoom: nextZoom, timeOffsetSec: nextOffset }
+            })
+          }
+          return
+        }
+
+        if (isHorizontalPan) {
+          const deltaPx = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY
+          const secPerPx = cur.viewDur / plotW
+          cur.onViewportChange((prev) => {
+            const vDur = cur.winDur / clamp(prev.timeZoom, MIN_TIME_ZOOM, MAX_TIME_ZOOM)
+            const nextOffset = clamp(
+              prev.timeOffsetSec + deltaPx * secPerPx,
+              0,
+              Math.max(0, cur.winDur - vDur),
+            )
+            return { ...prev, timeOffsetSec: nextOffset }
+          })
+          return
+        }
+
+        if (isVerticalPan) {
+          const curRange = rangeRef.current
+          const deltaSt = -e.deltaY / Math.max(8, curRange.rowHeight * 2.2)
+          cur.onViewportChange((prev) => {
+            const baseCenter = prev.pitchCenterMidi ?? 0.5 * (curRange.minMidi + curRange.maxMidi)
+            const nextCenter = clamp(baseCenter + deltaSt, MIN_VOCAL_MIDI, MAX_VOCAL_MIDI)
+            return { ...prev, pitchCenterMidi: nextCenter }
+          })
+        }
+      }
+
+      canvas.addEventListener('wheel', onWheel, { passive: false })
+      return () => canvas.removeEventListener('wheel', onWheel)
     }, [])
 
-    // Hit-test note blocks (exact interior first, then padded >= 12x14px hit-box)
+    // Hit-test note blocks (exact interior first, then padded hit-box)
     const hitTestNote = useCallback((localX: number, localY: number): NoteGeometry | null => {
       const geoms = noteGeomRef.current
       if (geoms.length === 0) return null
@@ -999,6 +1302,7 @@ export const PitchContourCanvas: React.FC<PitchContourCanvasProps> = React.memo(
     }, [])
 
     const cancelActiveDrag = useCallback(() => {
+      stopEdgeAutoScroll()
       const drag = dragRef.current
       if (!drag) return
       dragRef.current = null
@@ -1014,16 +1318,16 @@ export const PitchContourCanvas: React.FC<PitchContourCanvasProps> = React.memo(
         hudRef.current.style.opacity = '0'
       }
       scheduleRedraw()
-    }, [scheduleRedraw])
+    }, [scheduleRedraw, stopEdgeAutoScroll])
 
-    // Mini Scrub Ruler handlers
+    // Mini Scrub Ruler handlers (mapped to zoomed viewport)
     const songSecFromMiniRulerClientX = useCallback((clientX: number): number => {
       const el = miniRulerRef.current
-      const curClip = latestRef.current.clip
-      if (!el || !curClip) return 0
+      const cur = latestRef.current
+      if (!el || !cur.clip) return 0
       const rect = el.getBoundingClientRect()
       const frac = clamp((clientX - rect.left) / Math.max(1, rect.width), 0, 1)
-      return curClip.timelineStart + frac * curClip.duration
+      return cur.viewTimelineStart + frac * cur.viewDur
     }, [])
 
     const finishMiniScrub = useCallback(() => {
@@ -1038,42 +1342,101 @@ export const PitchContourCanvas: React.FC<PitchContourCanvasProps> = React.memo(
       latestRef.current.onScrubFrame?.()
     }, [])
 
+    // Horizontal Overview Scrollbar drag handlers
+    const finishHScrollDrag = useCallback(() => {
+      if (!hScrollDragRef.current.active) return
+      const { pointerId } = hScrollDragRef.current
+      hScrollDragRef.current.active = false
+      const el = hScrollTrackRef.current
+      if (el && el.hasPointerCapture(pointerId)) {
+        el.releasePointerCapture(pointerId)
+      }
+    }, [])
+
+    const updateTimeOffsetFromScrollClientX = useCallback((clientX: number, grabOffsetFrac: number) => {
+      const track = hScrollTrackRef.current
+      const cur = latestRef.current
+      if (!track || !cur.clip) return
+      const rect = track.getBoundingClientRect()
+      const trackW = Math.max(1, rect.width)
+      const pointerFrac = clamp((clientX - rect.left) / trackW, 0, 1)
+      const thumbFrac = clamp(cur.viewDur / cur.winDur, 0.05, 1)
+      const maxStartFrac = Math.max(0, 1 - thumbFrac)
+      const nextStartFrac = clamp(pointerFrac - grabOffsetFrac, 0, maxStartFrac)
+      cur.onViewportChange((prev) => ({
+        ...prev,
+        timeOffsetSec: nextStartFrac * cur.winDur,
+      }))
+    }, [])
+
+    const handleHScrollPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+      if (e.button !== 0 || !clip) return
+      e.stopPropagation()
+      const track = hScrollTrackRef.current
+      if (!track) return
+      const rect = track.getBoundingClientRect()
+      const pointerFrac = clamp((e.clientX - rect.left) / Math.max(1, rect.width), 0, 1)
+      const startFrac = clamp(timeOffsetSec / winDur, 0, 1)
+      const thumbFrac = clamp(viewDur / winDur, 0.05, 1)
+      const insideThumb = pointerFrac >= startFrac && pointerFrac <= startFrac + thumbFrac
+      const grabOffsetFrac = insideThumb ? pointerFrac - startFrac : thumbFrac * 0.5
+      track.setPointerCapture(e.pointerId)
+      hScrollDragRef.current = { active: true, pointerId: e.pointerId, grabOffsetFrac }
+      updateTimeOffsetFromScrollClientX(e.clientX, grabOffsetFrac)
+    }
+
+    const handleHScrollPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+      if (!hScrollDragRef.current.active || hScrollDragRef.current.pointerId !== e.pointerId) {
+        return
+      }
+      updateTimeOffsetFromScrollClientX(e.clientX, hScrollDragRef.current.grabOffsetFrac)
+    }
+
     // Reset interaction & abort active drag/mini-scrub when clip or track changes
     useEffect(() => {
       cancelActiveDrag()
       finishMiniScrub()
+      finishHScrollDrag()
+      touchPointsRef.current.clear()
+      pinchPrevRef.current = null
       hoveredNoteKeyRef.current = null
       focusedNoteIdxRef.current = null
       frozenRangeRef.current = null
       if (hudRef.current) {
         hudRef.current.style.opacity = '0'
       }
-    }, [trackId, clip?.id, cancelActiveDrag, finishMiniScrub])
+    }, [trackId, clip?.id, cancelActiveDrag, finishMiniScrub, finishHScrollDrag])
 
     // Abort active drag or mini-scrub immediately if recording/count-in starts
     useEffect(() => {
       if (isBusyRecording) {
         cancelActiveDrag()
         finishMiniScrub()
+        finishHScrollDrag()
       }
-    }, [isBusyRecording, cancelActiveDrag, finishMiniScrub])
+    }, [isBusyRecording, cancelActiveDrag, finishMiniScrub, finishHScrollDrag])
 
     useEffect(() => {
       const handleBlur = () => {
         cancelActiveDrag()
         finishMiniScrub()
+        finishHScrollDrag()
+        touchPointsRef.current.clear()
+        pinchPrevRef.current = null
       }
       window.addEventListener('blur', handleBlur)
       return () => {
         window.removeEventListener('blur', handleBlur)
         cancelActiveDrag()
         finishMiniScrub()
+        finishHScrollDrag()
       }
-    }, [cancelActiveDrag, finishMiniScrub])
+    }, [cancelActiveDrag, finishMiniScrub, finishHScrollDrag])
 
     const handleMiniRulerPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
       if (e.button !== 0 || !clip || isBusyRecording) return
       e.stopPropagation()
+      audioEngine.unlockAudioSync()
       e.currentTarget.setPointerCapture(e.pointerId)
       const sec = songSecFromMiniRulerClientX(e.clientX)
       miniScrubRef.current = { active: true, pointerId: e.pointerId, lastSec: sec }
@@ -1096,8 +1459,73 @@ export const PitchContourCanvas: React.FC<PitchContourCanvasProps> = React.memo(
       latestRef.current.onScrubFrame?.()
     }
 
-    // Canvas Note Interaction handlers
+    // Zoom button helpers
+    const stepTimeZoom = useCallback((factor: number) => {
+      const cur = latestRef.current
+      if (!cur.clip) return
+      cur.onViewportChange((prev) => {
+        const oldZoom = clamp(prev.timeZoom, MIN_TIME_ZOOM, MAX_TIME_ZOOM)
+        const nextZoom = clamp(Number((oldZoom * factor).toFixed(2)), MIN_TIME_ZOOM, MAX_TIME_ZOOM)
+        const oldViewDur = cur.winDur / oldZoom
+        const nextViewDur = cur.winDur / nextZoom
+        const centerRelSec = prev.timeOffsetSec + 0.5 * oldViewDur
+        const nextOffset = clamp(
+          centerRelSec - 0.5 * nextViewDur,
+          0,
+          Math.max(0, cur.winDur - nextViewDur),
+        )
+        return { ...prev, timeZoom: nextZoom, timeOffsetSec: nextOffset }
+      })
+    }, [])
+
+    const stepPitchZoom = useCallback((factor: number) => {
+      const cur = latestRef.current
+      if (!cur.clip) return
+      cur.onViewportChange((prev) => {
+        const nextZoom = clamp(
+          Number((prev.pitchZoom * factor).toFixed(2)),
+          MIN_PITCH_ZOOM,
+          MAX_PITCH_ZOOM,
+        )
+        const curRange = rangeRef.current
+        const nextCenter =
+          nextZoom <= 1.01
+            ? null
+            : (prev.pitchCenterMidi ?? 0.5 * (curRange.minMidi + curRange.maxMidi))
+        return { ...prev, pitchZoom: nextZoom, pitchCenterMidi: nextCenter }
+      })
+    }, [])
+
+    const handleResetZoom = useCallback(() => {
+      onViewportChange({
+        timeZoom: 1,
+        timeOffsetSec: 0,
+        pitchZoom: 1,
+        pitchCenterMidi: null,
+      })
+    }, [onViewportChange])
+
+    // Canvas Note Interaction & iPad Two-Finger Pinch/Pan handlers
     const handleCanvasPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+      if (e.pointerType === 'touch') {
+        touchPointsRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY })
+        if (touchPointsRef.current.size === 2) {
+          cancelActiveDrag()
+          const pts = Array.from(touchPointsRef.current.values())
+          const dx = pts[1].x - pts[0].x
+          const dy = pts[1].y - pts[0].y
+          pinchPrevRef.current = {
+            dist: Math.max(10, Math.hypot(dx, dy)),
+            midX: 0.5 * (pts[0].x + pts[1].x),
+            midY: 0.5 * (pts[0].y + pts[1].y),
+          }
+          return
+        }
+        if (touchPointsRef.current.size > 2) {
+          return
+        }
+      }
+
       if (e.button !== 0) return
       const canvas = canvasRef.current
       if (!canvas) return
@@ -1128,6 +1556,7 @@ export const PitchContourCanvas: React.FC<PitchContourCanvasProps> = React.memo(
         return
       }
 
+      audioEngine.unlockAudioSync()
       audioEngine.warmUpAudition()
       canvas.setPointerCapture(e.pointerId)
 
@@ -1142,9 +1571,12 @@ export const PitchContourCanvas: React.FC<PitchContourCanvasProps> = React.memo(
         noteIndex: hit.index,
         startX: e.clientX,
         startY: e.clientY,
+        lastClientY: e.clientY,
+        lastLocalY: localY,
         initialMidi: freshNote.effectiveTargetMidi,
         snappedMidi: freshNote.effectiveTargetMidi,
         rowHeight: Math.max(1e-3, rowHeight),
+        scrollAccumSt: 0,
         didDrag: false,
       }
       scheduleRedraw()
@@ -1153,22 +1585,79 @@ export const PitchContourCanvas: React.FC<PitchContourCanvasProps> = React.memo(
     const handleCanvasPointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
       const canvas = canvasRef.current
       if (!canvas) return
-      const drag = dragRef.current
 
+      // Handle iPad two-finger pinch-zoom & pan
+      if (e.pointerType === 'touch' && touchPointsRef.current.has(e.pointerId)) {
+        touchPointsRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY })
+        if (touchPointsRef.current.size === 2 && pinchPrevRef.current) {
+          const cur = latestRef.current
+          if (!cur.clip) return
+          const pts = Array.from(touchPointsRef.current.values())
+          const dist = Math.max(10, Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y))
+          const midX = 0.5 * (pts[0].x + pts[1].x)
+          const midY = 0.5 * (pts[0].y + pts[1].y)
+          const prevPinch = pinchPrevRef.current
+          const ratio = clamp(dist / prevPinch.dist, 0.85, 1.18)
+          const dx = midX - prevPinch.midX
+          const dy = midY - prevPinch.midY
+          pinchPrevRef.current = { dist, midX, midY }
+
+          const rect = canvas.getBoundingClientRect()
+          const plotW = Math.max(10, rect.width - cur.leftGutter - PITCH_RIGHT_PAD)
+          const anchorFrac = clamp((midX - rect.left - cur.leftGutter) / plotW, 0, 1)
+
+          cur.onViewportChange((prev) => {
+            const oldZoom = clamp(prev.timeZoom, MIN_TIME_ZOOM, MAX_TIME_ZOOM)
+            const nextZoom = clamp(Number((oldZoom * ratio).toFixed(3)), MIN_TIME_ZOOM, MAX_TIME_ZOOM)
+            const oldViewDur = cur.winDur / oldZoom
+            const nextViewDur = cur.winDur / nextZoom
+            const anchorRelSec = prev.timeOffsetSec + anchorFrac * oldViewDur
+            const panSec = -(dx / plotW) * nextViewDur
+            const nextOffset = clamp(
+              anchorRelSec - anchorFrac * nextViewDur + panSec,
+              0,
+              Math.max(0, cur.winDur - nextViewDur),
+            )
+            let nextPitchCenter = prev.pitchCenterMidi
+            if (prev.pitchZoom > 1.001) {
+              const curRange = rangeRef.current
+              const baseCenter = prev.pitchCenterMidi ?? 0.5 * (curRange.minMidi + curRange.maxMidi)
+              nextPitchCenter = clamp(
+                baseCenter + dy / Math.max(8, curRange.rowHeight),
+                MIN_VOCAL_MIDI,
+                MAX_VOCAL_MIDI,
+              )
+            }
+            return {
+              ...prev,
+              timeZoom: nextZoom,
+              timeOffsetSec: nextOffset,
+              pitchCenterMidi: nextPitchCenter,
+            }
+          })
+          return
+        }
+      }
+
+      const drag = dragRef.current
       if (drag && drag.pointerId === e.pointerId) {
+        const rect = canvas.getBoundingClientRect()
+        drag.lastClientY = e.clientY
+        drag.lastLocalY = e.clientY - rect.top
         const dyPx = e.clientY - drag.startY
         if (!drag.didDrag && Math.abs(dyPx) >= DRAG_DEADZONE_PX) {
           drag.didDrag = true
           canvas.style.cursor = 'ns-resize'
         }
         if (drag.didDrag) {
-          const deltaSt = -dyPx / drag.rowHeight
+          const deltaSt = -dyPx / drag.rowHeight + drag.scrollAccumSt
           const bounds = getNoteDragBounds(drag.note)
           const nextMidi = clamp(Math.round(drag.initialMidi + deltaSt), bounds.min, bounds.max)
           if (nextMidi !== drag.snappedMidi) {
             drag.snappedMidi = nextMidi
             audioEngine.auditionPitchMidi(nextMidi)
           }
+          startEdgeAutoScrollIfNeeded()
           scheduleRedraw()
         }
         return
@@ -1194,14 +1683,37 @@ export const PitchContourCanvas: React.FC<PitchContourCanvasProps> = React.memo(
     }
 
     const handleCanvasPointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
+      if (e.pointerType === 'touch') {
+        touchPointsRef.current.delete(e.pointerId)
+        if (touchPointsRef.current.size < 2) {
+          pinchPrevRef.current = null
+        }
+      }
+
       const drag = dragRef.current
       if (!drag || drag.pointerId !== e.pointerId) return
+      stopEdgeAutoScroll()
       const canvas = canvasRef.current
       if (canvas && canvas.hasPointerCapture(e.pointerId)) {
         canvas.releasePointerCapture(e.pointerId)
       }
+
+      const scrolledRange = frozenRangeRef.current
+      const hadEdgeScroll = Math.abs(drag.scrollAccumSt) > 0.1
       dragRef.current = null
       frozenRangeRef.current = null
+
+      if (hadEdgeScroll && scrolledRange && latestRef.current.pitchZoom > 1.001) {
+        const nextMid = clamp(
+          0.5 * (scrolledRange.minMidi + scrolledRange.maxMidi),
+          MIN_VOCAL_MIDI,
+          MAX_VOCAL_MIDI,
+        )
+        latestRef.current.onViewportChange((prev) => ({
+          ...prev,
+          pitchCenterMidi: nextMid,
+        }))
+      }
 
       const curClip = latestRef.current.clip
       if (drag.didDrag && drag.snappedMidi !== drag.initialMidi && curClip) {
@@ -1228,6 +1740,16 @@ export const PitchContourCanvas: React.FC<PitchContourCanvasProps> = React.memo(
       }
 
       scheduleRedraw()
+    }
+
+    const handleCanvasPointerCancel = (e: React.PointerEvent<HTMLCanvasElement>) => {
+      if (e.pointerType === 'touch') {
+        touchPointsRef.current.delete(e.pointerId)
+        if (touchPointsRef.current.size < 2) {
+          pinchPrevRef.current = null
+        }
+      }
+      cancelActiveDrag()
     }
 
     const handleCanvasDoubleClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
@@ -1336,6 +1858,7 @@ export const PitchContourCanvas: React.FC<PitchContourCanvasProps> = React.memo(
           bounds.max,
         )
         if (nextMidi !== note.effectiveTargetMidi) {
+          audioEngine.unlockAudioSync()
           audioEngine.warmUpAudition()
           audioEngine.auditionPitchMidi(nextMidi)
           if (nextMidi === note.autoTargetMidi) {
@@ -1376,6 +1899,11 @@ export const PitchContourCanvas: React.FC<PitchContourCanvasProps> = React.memo(
     }
 
     const miniRulerH = isExpanded ? 18 : 16
+    const isZoomed = timeZoom > 1.01 || pitchZoom > 1.01
+    const showHScrollbar = Boolean(clip && timeZoom > 1.01)
+    const thumbLeftPct = (timeOffsetSec / winDur) * 100
+    const thumbWidthPct = clamp((viewDur / winDur) * 100, 6, 100)
+    const lrBadgeText = isProcessingActive ? 'L: RAW · R: TUNED' : 'L: RAW · R: BYPASSED'
 
     return (
       <div
@@ -1387,192 +1915,421 @@ export const PitchContourCanvas: React.FC<PitchContourCanvasProps> = React.memo(
           backgroundColor: 'var(--bg-surface)',
         }}
       >
-        {/* Top Mini Scrub Ruler Bar (100% clickable across [PITCH_LEFT_GUTTER .. W - PITCH_RIGHT_PAD]) */}
-        <div
-          className="relative flex items-center shrink-0 border-b select-none"
-          style={{
-            height: miniRulerH,
-            borderColor: 'var(--border-hairline)',
-            backgroundColor: 'var(--bg-canvas)',
-          }}
-        >
-          {/* Left gutter header cell */}
+        {/* Expanded Swiss Zoom & Compare Toolbar */}
+        {isExpanded && (
           <div
-            className="flex items-center justify-end pr-1.5 h-full shrink-0 border-r"
+            data-testid="pitch-zoom-bar"
+            className="flex items-center justify-between gap-2 px-2 shrink-0 border-b select-none"
             style={{
-              width: PITCH_LEFT_GUTTER,
+              height: 24,
               borderColor: 'var(--border-hairline)',
-              fontSize: '7.5px',
-              fontWeight: 700,
-              letterSpacing: '0.07em',
-              color: 'var(--ink-muted)',
+              backgroundColor: 'var(--bg-canvas)',
             }}
           >
-            TIME
-          </div>
+            <div className="flex items-center gap-2">
+              <div className="flex items-center gap-1">
+                <span
+                  style={{
+                    fontSize: '8px',
+                    fontWeight: 700,
+                    letterSpacing: '0.07em',
+                    color: 'var(--ink-muted)',
+                  }}
+                >
+                  H-ZOOM
+                </span>
+                <button
+                  type="button"
+                  data-testid="btn-pitch-hzoom-out"
+                  disabled={!clip || timeZoom <= MIN_TIME_ZOOM + 0.01}
+                  onClick={(e) => {
+                    e.currentTarget.blur()
+                    stepTimeZoom(1 / 1.5)
+                  }}
+                  className="sw-btn sw-btn--compact"
+                  style={{ width: 18, height: 18, padding: 0, fontSize: '10px' }}
+                  aria-label="Zoom out horizontally"
+                >
+                  −
+                </button>
+                <span
+                  data-testid="pitch-hzoom-value"
+                  className="tabular text-center"
+                  style={{
+                    minWidth: 28,
+                    fontSize: '9px',
+                    fontWeight: 700,
+                    color: 'var(--ink-primary)',
+                  }}
+                >
+                  {timeZoom.toFixed(1)}×
+                </span>
+                <button
+                  type="button"
+                  data-testid="btn-pitch-hzoom-in"
+                  disabled={!clip || timeZoom >= MAX_TIME_ZOOM - 0.01}
+                  onClick={(e) => {
+                    e.currentTarget.blur()
+                    stepTimeZoom(1.5)
+                  }}
+                  className="sw-btn sw-btn--compact"
+                  style={{ width: 18, height: 18, padding: 0, fontSize: '10px' }}
+                  aria-label="Zoom in horizontally"
+                >
+                  +
+                </button>
+              </div>
 
-          {/* Interactive Mini Scrub Ruler aligned 1:1 with canvas plot [PITCH_LEFT_GUTTER .. W - PITCH_RIGHT_PAD] */}
-          <div
-            ref={miniRulerRef}
-            data-testid="pitch-mini-ruler"
-            title={clip ? 'Click or drag to scrub clip playhead' : undefined}
-            onPointerDown={handleMiniRulerPointerDown}
-            onPointerMove={handleMiniRulerPointerMove}
-            onPointerUp={finishMiniScrub}
-            onPointerCancel={finishMiniScrub}
-            onLostPointerCapture={finishMiniScrub}
-            className="absolute top-0 bottom-0 overflow-hidden"
-            style={{
-              left: PITCH_LEFT_GUTTER,
-              right: PITCH_RIGHT_PAD,
-              cursor: clip && !isBusyRecording ? 'ew-resize' : 'default',
-            }}
-          >
-            {miniTicks.map((tick) => (
               <div
-                key={tick.sec.toFixed(3)}
-                className="pointer-events-none absolute top-0 bottom-0 flex items-center border-l pl-1 tabular"
+                aria-hidden="true"
+                style={{ width: 1, height: 12, backgroundColor: 'var(--border-hairline)' }}
+              />
+
+              <div className="flex items-center gap-1">
+                <span
+                  style={{
+                    fontSize: '8px',
+                    fontWeight: 700,
+                    letterSpacing: '0.07em',
+                    color: 'var(--ink-muted)',
+                  }}
+                >
+                  V-ZOOM
+                </span>
+                <button
+                  type="button"
+                  data-testid="btn-pitch-vzoom-out"
+                  disabled={!clip || pitchZoom <= MIN_PITCH_ZOOM + 0.01}
+                  onClick={(e) => {
+                    e.currentTarget.blur()
+                    stepPitchZoom(1 / 1.35)
+                  }}
+                  className="sw-btn sw-btn--compact"
+                  style={{ width: 18, height: 18, padding: 0, fontSize: '10px' }}
+                  aria-label="Zoom out vertically"
+                >
+                  −
+                </button>
+                <span
+                  data-testid="pitch-vzoom-value"
+                  className="tabular text-center"
+                  style={{
+                    minWidth: 28,
+                    fontSize: '9px',
+                    fontWeight: 700,
+                    color: 'var(--ink-primary)',
+                  }}
+                >
+                  {pitchZoom.toFixed(1)}×
+                </span>
+                <button
+                  type="button"
+                  data-testid="btn-pitch-vzoom-in"
+                  disabled={!clip || pitchZoom >= MAX_PITCH_ZOOM - 0.01}
+                  onClick={(e) => {
+                    e.currentTarget.blur()
+                    stepPitchZoom(1.35)
+                  }}
+                  className="sw-btn sw-btn--compact"
+                  style={{ width: 18, height: 18, padding: 0, fontSize: '10px' }}
+                  aria-label="Zoom in vertically"
+                >
+                  +
+                </button>
+              </div>
+
+              <button
+                type="button"
+                data-testid="btn-pitch-zoom-fit"
+                disabled={!clip || !isZoomed}
+                onClick={(e) => {
+                  e.currentTarget.blur()
+                  handleResetZoom()
+                }}
+                className="sw-btn sw-btn--compact"
+                style={{ height: 18, padding: '0 6px', fontSize: '8.5px' }}
+              >
+                FIT
+              </button>
+            </div>
+
+            <div className="flex items-center gap-2 min-w-0">
+              {isLrCompareActive && (
+                <span
+                  data-testid="lr-compare-badge"
+                  className="px-1.5 py-0.5 rounded-[2px] tabular shrink-0"
+                  style={{
+                    backgroundColor: 'var(--accent-red)',
+                    color: 'var(--bg-surface)',
+                    fontSize: '8.5px',
+                    fontWeight: 700,
+                    letterSpacing: '0.07em',
+                  }}
+                >
+                  {lrBadgeText}
+                </span>
+              )}
+              <span
+                className="truncate"
                 style={{
-                  left: `${tick.leftPct}%`,
-                  borderColor: 'var(--border-hairline)',
                   fontSize: '8px',
                   fontWeight: 600,
+                  letterSpacing: '0.06em',
                   color: 'var(--ink-muted)',
-                  lineHeight: 1,
                 }}
               >
-                {tick.label}
-              </div>
-            ))}
+                DRAG NOTES ±15 ST · PINCH / ⌘+SCROLL TO ZOOM
+              </span>
+            </div>
           </div>
-        </div>
+        )}
 
-        {/* Interactive Semitone Plot Area */}
-        <div ref={plotContainerRef} className="relative flex-1 min-h-0 w-full">
-          <canvas
-            ref={canvasRef}
-            tabIndex={0}
-            aria-label="Interactive Pitch Note Editor"
-            onPointerDown={handleCanvasPointerDown}
-            onPointerMove={handleCanvasPointerMove}
-            onPointerUp={handleCanvasPointerUp}
-            onPointerCancel={cancelActiveDrag}
-            onLostPointerCapture={cancelActiveDrag}
-            onPointerLeave={handleCanvasPointerLeave}
-            onBlur={handleCanvasBlur}
-            onDoubleClick={handleCanvasDoubleClick}
-            onKeyDown={handleCanvasKeyDown}
-            className="pitch-editor-canvas block w-full h-full outline-none"
-          />
-
-          {/* Floating DOM-ref Hover / Drag Note HUD Pill (zero React re-renders) */}
+        {/* Plot + Mini-Ruler Wrapper (Playhead hairline spans mini-ruler + plot cleanly) */}
+        <div className="relative flex flex-col flex-1 min-h-0 w-full">
+          {/* Top Mini Scrub Ruler Bar (aligned 1:1 with canvas plot [leftGutter .. W - PITCH_RIGHT_PAD]) */}
           <div
-            ref={hudRef}
-            data-testid="pitch-note-hud"
-            aria-hidden="true"
-            className="pointer-events-none absolute top-0 left-0 z-20 px-1.5 py-0.5 rounded-[2px] tabular whitespace-nowrap"
+            className="relative flex items-center shrink-0 border-b select-none"
             style={{
-              backgroundColor: 'var(--ink-primary)',
-              color: 'var(--bg-surface)',
-              fontSize: '9px',
-              fontWeight: 600,
-              letterSpacing: '0.03em',
-              opacity: 0,
-              transition: 'opacity 70ms ease',
-              willChange: 'transform',
+              height: miniRulerH,
+              borderColor: 'var(--border-hairline)',
+              backgroundColor: 'var(--bg-canvas)',
             }}
-          />
-
-          {/* Screen-reader live region for keyboard note adjustments */}
-          <span ref={liveRegionRef} className="sr-only" aria-live="polite" />
-
-          {/* Subtle status overlay when empty or rendering */}
-          {!clip && (
+          >
+            {/* Left gutter header cell */}
             <div
-              className="pointer-events-none absolute inset-0 flex items-center justify-center pl-9"
+              className="flex items-center justify-end pr-1.5 h-full shrink-0 border-r"
               style={{
-                fontSize: '9.5px',
-                letterSpacing: '0.09em',
-                color: 'var(--ink-muted)',
-                fontWeight: 600,
-              }}
-            >
-              RECORD VOCALS OR CLICK DEMO TO INSPECT PITCH CONTOUR
-            </div>
-          )}
-
-          {clip && isRendering && (
-            <div
-              className="pointer-events-none absolute top-1.5 right-2 flex items-center gap-1.5 px-1.5 py-0.5 rounded-[2px] border"
-              style={{
-                backgroundColor: 'var(--bg-surface)',
+                width: leftGutter,
                 borderColor: 'var(--border-hairline)',
-                fontSize: '8.5px',
+                fontSize: '7.5px',
                 fontWeight: 700,
-                letterSpacing: '0.08em',
-                color: 'var(--ink-secondary)',
-              }}
-            >
-              <span
-                className="inline-block w-1.5 h-1.5 rounded-full animate-inton-pulse"
-                style={{ backgroundColor: 'var(--accent-red)' }}
-              />
-              ANALYZING
-            </div>
-          )}
-
-          {clip && !isRendering && contour && (
-            <div
-              className="pointer-events-none absolute bottom-1 right-2 flex items-center gap-2.5"
-              style={{
-                fontSize: '8px',
-                fontWeight: 600,
                 letterSpacing: '0.07em',
                 color: 'var(--ink-muted)',
               }}
             >
-              <span className="flex items-center gap-1">
-                <span
-                  className="inline-block w-3"
-                  style={{ borderTop: '1.25px dashed var(--pitch-raw-line)' }}
-                />
-                RAW
-              </span>
-              <span className="flex items-center gap-1">
-                <span
-                  className="inline-block w-3"
-                  style={{
-                    borderTop: `1.75px solid ${isProcessingActive ? 'var(--accent-red)' : 'var(--ink-muted)'}`,
-                  }}
-                />
-                CORRECTED
-              </span>
+              TIME
             </div>
-          )}
+
+            {/* Interactive Mini Scrub Ruler */}
+            <div
+              ref={miniRulerRef}
+              data-testid="pitch-mini-ruler"
+              title={clip ? 'Click or drag to scrub clip playhead' : undefined}
+              onPointerDown={handleMiniRulerPointerDown}
+              onPointerMove={handleMiniRulerPointerMove}
+              onPointerUp={finishMiniScrub}
+              onPointerCancel={finishMiniScrub}
+              onLostPointerCapture={finishMiniScrub}
+              className="absolute top-0 bottom-0 overflow-hidden"
+              style={{
+                left: leftGutter,
+                right: PITCH_RIGHT_PAD,
+                cursor: clip && !isBusyRecording ? 'ew-resize' : 'default',
+                touchAction: 'none',
+              }}
+            >
+              {miniTicks.map((tick) => (
+                <div
+                  key={tick.sec.toFixed(3)}
+                  className="pointer-events-none absolute top-0 bottom-0 flex items-center border-l pl-1 tabular"
+                  style={{
+                    left: `${tick.leftPct}%`,
+                    borderColor: 'var(--border-hairline)',
+                    fontSize: '8px',
+                    fontWeight: 600,
+                    color: 'var(--ink-muted)',
+                    lineHeight: 1,
+                  }}
+                >
+                  {tick.label}
+                </div>
+              ))}
+            </div>
+          </div>
+
+          {/* Interactive Semitone Plot Area */}
+          <div ref={plotContainerRef} className="relative flex-1 min-h-0 w-full">
+            <canvas
+              ref={canvasRef}
+              tabIndex={0}
+              aria-label="Interactive Pitch Note Editor"
+              onPointerDown={handleCanvasPointerDown}
+              onPointerMove={handleCanvasPointerMove}
+              onPointerUp={handleCanvasPointerUp}
+              onPointerCancel={handleCanvasPointerCancel}
+              onLostPointerCapture={cancelActiveDrag}
+              onPointerLeave={handleCanvasPointerLeave}
+              onBlur={handleCanvasBlur}
+              onDoubleClick={handleCanvasDoubleClick}
+              onKeyDown={handleCanvasKeyDown}
+              className="pitch-editor-canvas block w-full h-full outline-none"
+              style={{ touchAction: 'none' }}
+            />
+
+            {/* Floating DOM-ref Hover / Drag Note HUD Pill (zero React re-renders) */}
+            <div
+              ref={hudRef}
+              data-testid="pitch-note-hud"
+              aria-hidden="true"
+              className="pointer-events-none absolute top-0 left-0 z-20 px-1.5 py-0.5 rounded-[2px] tabular whitespace-nowrap"
+              style={{
+                backgroundColor: 'var(--ink-primary)',
+                color: 'var(--bg-surface)',
+                fontSize: '9px',
+                fontWeight: 600,
+                letterSpacing: '0.03em',
+                opacity: 0,
+                transition: 'opacity 70ms ease',
+                willChange: 'transform',
+              }}
+            />
+
+            {/* Screen-reader live region for keyboard note adjustments */}
+            <span ref={liveRegionRef} className="sr-only" aria-live="polite" />
+
+            {/* Compact-mode L/R Compare Badge */}
+            {!isExpanded && isLrCompareActive && (
+              <div
+                data-testid="lr-compare-badge"
+                className="pointer-events-none absolute top-1.5 right-2 z-10 px-1.5 py-0.5 rounded-[2px] tabular"
+                style={{
+                  backgroundColor: 'var(--accent-red)',
+                  color: 'var(--bg-surface)',
+                  fontSize: '8px',
+                  fontWeight: 700,
+                  letterSpacing: '0.07em',
+                }}
+              >
+                {lrBadgeText}
+              </div>
+            )}
+
+            {/* Subtle status overlay when empty or rendering */}
+            {!clip && (
+              <div
+                className="pointer-events-none absolute inset-0 flex items-center justify-center pl-9"
+                style={{
+                  fontSize: '9.5px',
+                  letterSpacing: '0.09em',
+                  color: 'var(--ink-muted)',
+                  fontWeight: 600,
+                }}
+              >
+                RECORD VOCALS OR CLICK DEMO TO INSPECT PITCH CONTOUR
+              </div>
+            )}
+
+            {clip && isRendering && (
+              <div
+                className="pointer-events-none absolute top-1.5 right-2 flex items-center gap-1.5 px-1.5 py-0.5 rounded-[2px] border"
+                style={{
+                  backgroundColor: 'var(--bg-surface)',
+                  borderColor: 'var(--border-hairline)',
+                  fontSize: '8.5px',
+                  fontWeight: 700,
+                  letterSpacing: '0.08em',
+                  color: 'var(--ink-secondary)',
+                }}
+              >
+                <span
+                  className="inline-block w-1.5 h-1.5 rounded-full animate-inton-pulse"
+                  style={{ backgroundColor: 'var(--accent-red)' }}
+                />
+                ANALYZING
+              </div>
+            )}
+
+            {clip && !isRendering && contour && (
+              <div
+                className="pointer-events-none absolute bottom-1 right-2 flex items-center gap-2.5"
+                style={{
+                  fontSize: '8px',
+                  fontWeight: 600,
+                  letterSpacing: '0.07em',
+                  color: 'var(--ink-muted)',
+                }}
+              >
+                <span className="flex items-center gap-1">
+                  <span
+                    className="inline-block w-3"
+                    style={{ borderTop: '1.25px dashed var(--pitch-raw-line)' }}
+                  />
+                  RAW
+                </span>
+                <span className="flex items-center gap-1">
+                  <span
+                    className="inline-block w-3"
+                    style={{
+                      borderTop: `1.75px solid ${isProcessingActive ? 'var(--accent-red)' : 'var(--ink-muted)'}`,
+                    }}
+                  />
+                  CORRECTED
+                </span>
+              </div>
+            )}
+          </div>
+
+          {/* 60fps Synced Playhead Hairline + Mini-Ruler Marker (driven by App single rAF loop) */}
+          <div
+            ref={pitchPlayheadRef}
+            aria-hidden="true"
+            className="pointer-events-none absolute top-0 bottom-0 left-0 z-[15]"
+            style={{
+              width: 1,
+              backgroundColor: 'var(--accent-red)',
+              opacity: 0,
+              willChange: 'transform',
+            }}
+          >
+            <svg
+              width="7"
+              height="5"
+              viewBox="0 0 7 5"
+              className="block"
+              style={{ marginLeft: -3 }}
+            >
+              <polygon points="0,0 7,0 3.5,5" fill="var(--accent-red)" />
+            </svg>
+          </div>
         </div>
 
-        {/* 60fps Synced Playhead Hairline + Mini-Ruler Marker (driven by App single rAF loop) */}
-        <div
-          ref={pitchPlayheadRef}
-          aria-hidden="true"
-          className="pointer-events-none absolute top-0 bottom-0 left-0 z-[15]"
-          style={{
-            width: 1,
-            backgroundColor: 'var(--accent-red)',
-            opacity: 0,
-            willChange: 'transform',
-          }}
-        >
-          <svg
-            width="7"
-            height="5"
-            viewBox="0 0 7 5"
-            className="block"
-            style={{ marginLeft: -3 }}
+        {/* Horizontal Overview Scrollbar when zoomed in horizontally */}
+        {showHScrollbar && (
+          <div
+            data-testid="pitch-h-scrollbar"
+            className="relative flex items-center shrink-0 border-t select-none"
+            style={{
+              height: 12,
+              borderColor: 'var(--border-hairline)',
+              backgroundColor: 'var(--bg-canvas)',
+            }}
           >
-            <polygon points="0,0 7,0 3.5,5" fill="var(--accent-red)" />
-          </svg>
-        </div>
+            <div
+              className="h-full shrink-0 border-r"
+              style={{ width: leftGutter, borderColor: 'var(--border-hairline)' }}
+            />
+            <div
+              ref={hScrollTrackRef}
+              onPointerDown={handleHScrollPointerDown}
+              onPointerMove={handleHScrollPointerMove}
+              onPointerUp={finishHScrollDrag}
+              onPointerCancel={finishHScrollDrag}
+              onLostPointerCapture={finishHScrollDrag}
+              className="relative flex-1 h-full cursor-pointer"
+              style={{ marginRight: PITCH_RIGHT_PAD, touchAction: 'none' }}
+            >
+              <div
+                data-testid="pitch-h-scrollbar-thumb"
+                className="absolute top-[2px] bottom-[2px] rounded-[1px]"
+                style={{
+                  left: `${thumbLeftPct}%`,
+                  width: `${thumbWidthPct}%`,
+                  backgroundColor: 'var(--ink-secondary)',
+                }}
+              />
+            </div>
+          </div>
+        )}
       </div>
     )
   },

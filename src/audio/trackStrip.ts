@@ -57,10 +57,13 @@ export interface TrackStripInit {
 
 export interface TrackStripGraph {
   readonly input: GainNode
+  readonly lrCompareInputL: GainNode
+  readonly lrCompareInputR: GainNode
   readonly output: GainNode
   readonly analyser: AnalyserNode | null
   updateTone(tone: ToneSettings, immediate?: boolean): void
   updateMix(volume: number, pan: number, audible: boolean, immediate?: boolean): void
+  setLrCompareMode(active: boolean, immediate?: boolean): void
   getPeakLevel(): number
   getGainReductionDb(): number
   disconnect(): void
@@ -87,7 +90,7 @@ function setParamSmooth(
   tau = RAMP_TAU_SEC,
 ): void {
   const now = ctx.currentTime
-  if (immediate || typeof OfflineAudioContext !== 'undefined' && ctx instanceof OfflineAudioContext) {
+  if (immediate || (typeof OfflineAudioContext !== 'undefined' && ctx instanceof OfflineAudioContext)) {
     param.setValueAtTime(value, now)
   } else {
     param.setTargetAtTime(value, now, tau)
@@ -106,6 +109,24 @@ export function buildTrackStripGraph(
 ): TrackStripGraph {
   const input = ctx.createGain()
   input.gain.setValueAtTime(1, 0)
+
+  // Persistent L/R Compare split inputs: Dry -> L (channel 0), Wet -> R (channel 1)
+  const lrCompareInputL = ctx.createGain()
+  lrCompareInputL.gain.setValueAtTime(1, 0)
+  lrCompareInputL.channelCount = 1
+  lrCompareInputL.channelCountMode = 'explicit'
+  lrCompareInputL.channelInterpretation = 'speakers'
+
+  const lrCompareInputR = ctx.createGain()
+  lrCompareInputR.gain.setValueAtTime(1, 0)
+  lrCompareInputR.channelCount = 1
+  lrCompareInputR.channelCountMode = 'explicit'
+  lrCompareInputR.channelInterpretation = 'speakers'
+
+  const lrCompareMerger = ctx.createChannelMerger(2)
+  lrCompareInputL.connect(lrCompareMerger, 0, 0)
+  lrCompareInputR.connect(lrCompareMerger, 0, 1)
+  lrCompareMerger.connect(input)
 
   // Local HPF crossfade keeps a single audio topology so toggling HPF or A/B Bypass never clicks
   const hpfFilter = ctx.createBiquadFilter()
@@ -180,7 +201,16 @@ export function buildTrackStripGraph(
     muteGain.connect(analyser)
   }
 
+  let lrCompareActive = false
+  let lastTone: ToneSettings = settings.tone
+  let lastMix = {
+    volume: settings.volume,
+    pan: settings.pan,
+    audible: settings.audible,
+  }
+
   const updateTone = (tone: ToneSettings, immediate = false): void => {
+    lastTone = tone
     const bypassed = tone.bypassed
     const hpfActive = !bypassed && tone.hpf !== 'off'
     const hpfFreq = tone.hpf === '120' ? 120 : 80
@@ -193,7 +223,9 @@ export function buildTrackStripGraph(
     setParamSmooth(eqPresence.gain, bypassed ? 0 : clamp(tone.presenceDb, -6, 6), ctx, immediate)
     setParamSmooth(eqAir.gain, bypassed ? 0 : clamp(tone.airDb, -6, 6), ctx, immediate)
 
-    const comp = mapCompressorParams(bypassed ? 0 : tone.compress)
+    // In L/R Compare mode, ramp stereo-linked compressor to unity bypass and room wet to 0
+    // so L (raw) and R (tuned) have zero stereo bleed or cross-ducking while keeping HPF+EQ intact.
+    const comp = mapCompressorParams(bypassed || lrCompareActive ? 0 : tone.compress)
     setParamSmooth(compressor.threshold, comp.threshold, ctx, immediate)
     setParamSmooth(compressor.ratio, comp.ratio, ctx, immediate)
     setParamSmooth(compressor.knee, comp.knee, ctx, immediate)
@@ -201,15 +233,23 @@ export function buildTrackStripGraph(
     setParamSmooth(compressor.release, comp.release, ctx, immediate)
     setParamSmooth(makeupGain.gain, comp.makeupGainLinear, ctx, immediate)
 
-    const room = bypassed ? 0 : clamp(tone.room, 0, 1)
+    const room = bypassed || lrCompareActive ? 0 : clamp(tone.room, 0, 1)
     setParamSmooth(roomDryGain.gain, 1.0 - 0.25 * room, ctx, immediate)
     setParamSmooth(roomWetGain.gain, room * 0.9, ctx, immediate)
   }
 
   const updateMix = (volume: number, pan: number, audible: boolean, immediate = false): void => {
+    lastMix = { volume, pan, audible }
     setParamSmooth(volumeGain.gain, clamp(volume, 0, 1.5), ctx, immediate)
-    setParamSmooth(panner.pan, clamp(pan, -1, 1), ctx, immediate)
+    setParamSmooth(panner.pan, lrCompareActive ? 0 : clamp(pan, -1, 1), ctx, immediate)
     setParamSmooth(muteGain.gain, audible ? 1 : 0, ctx, immediate, MUTE_TAU_SEC)
+  }
+
+  const setLrCompareMode = (active: boolean, immediate = false): void => {
+    if (lrCompareActive === active && !immediate) return
+    lrCompareActive = active
+    updateTone(lastTone, immediate)
+    updateMix(lastMix.volume, lastMix.pan, lastMix.audible, immediate)
   }
 
   // Initialize exact starting values at currentTime
@@ -218,10 +258,13 @@ export function buildTrackStripGraph(
 
   return {
     input,
+    lrCompareInputL,
+    lrCompareInputR,
     output: muteGain,
     analyser,
     updateTone,
     updateMix,
+    setLrCompareMode,
     getPeakLevel(): number {
       if (!analyser || !meterScratch) return 0
       analyser.getFloatTimeDomainData(meterScratch)
@@ -238,6 +281,9 @@ export function buildTrackStripGraph(
     },
     disconnect(): void {
       try {
+        lrCompareInputL.disconnect()
+        lrCompareInputR.disconnect()
+        lrCompareMerger.disconnect()
         input.disconnect()
         hpfFilter.disconnect()
         hpfWetGain.disconnect()

@@ -353,4 +353,71 @@ describe('TD-PSOLA pitch shifting, formant preservation, and performance', () =>
     // Also guard FFT nextPow2 against 32-bit overflow
     expect(() => nextPow2((1 << 24) + 1)).toThrow(RangeError)
   })
+
+  it('cleanly shifts vocals by ±12 st and ±15 st (down to C2 = 65 Hz) without fundamental cancellation or DC offset', () => {
+    const fs = 48000
+    const wideCases = [
+      { label: 'C4 -> C3 (-12 st)', inMidi: 60, targetMidi: 48 },
+      { label: 'D#3 -> C2 (-15 st)', inMidi: 51, targetMidi: 36 },
+      { label: 'C3 -> C4 (+12 st)', inMidi: 48, targetMidi: 60 },
+      { label: 'C3 -> D#4 (+15 st)', inMidi: 48, targetMidi: 63 },
+    ]
+
+    for (const c of wideCases) {
+      const dry = synthSteadyVowel(c.inMidi, 0.9, fs, 'a', 0.42)
+      const analysis = analyzeAudio([dry], fs)
+      expect(analysis.baseNotes!.length).toBe(1)
+      const note = analysis.baseNotes![0]
+      const params: EffectivePitchParams = {
+        enabled: true,
+        bypassed: false,
+        noteMask: new Array<boolean>(12).fill(true),
+        strength: 0.75,
+        glideMs: 25,
+        vibratoPreserve: 0.7,
+        addVibratoDepthCents: 0,
+        addVibratoRateHz: 5.5,
+        addVibratoOnsetMs: 220,
+        noteOverrides: [{ startSec: note.startSec, endSec: note.endSec, targetMidi: c.targetMidi }],
+      }
+      const { channels } = renderPitchCorrected([dry], analysis, params)
+      const wet = channels[0]
+
+      // 1. Verify finite output, matched RMS, and near-zero DC offset
+      const mStart = Math.floor(wet.length * 0.2)
+      const mEnd = Math.floor(wet.length * 0.8)
+      let drySq = 0
+      let wetSq = 0
+      let wetMean = 0
+      for (let i = 0; i < wet.length; i++) {
+        expect(Number.isFinite(wet[i])).toBe(true)
+        if (i >= mStart && i < mEnd) {
+          drySq += dry[i] * dry[i]
+          wetSq += wet[i] * wet[i]
+          wetMean += wet[i]
+        }
+      }
+      const count = mEnd - mStart
+      const dcOffset = Math.abs(wetMean / count)
+      expect(dcOffset).toBeLessThan(0.01)
+
+      const rmsRatio = Math.sqrt(wetSq / Math.max(1e-12, drySq))
+      expect(rmsRatio).toBeGreaterThan(0.75)
+      expect(rmsRatio).toBeLessThan(1.3)
+
+      // 2. Re-analyze output with YIN and confirm shifted F0 lands accurately on targetMidi
+      const outYin = analyzeYin(wet, fs)
+      const outMidis: number[] = []
+      for (let f = 0; f < outYin.frameCentersSec.length; f++) {
+        const t = outYin.frameCentersSec[f]
+        if (t >= 0.25 && t <= 0.7 && outYin.voiced[f] === 1 && Number.isFinite(outYin.rawMidi[f])) {
+          outMidis.push(outYin.rawMidi[f])
+        }
+      }
+      expect(outMidis.length).toBeGreaterThan(30)
+      const errCents = Math.abs(median(outMidis) - c.targetMidi) * 100
+      expect(errCents).toBeLessThan(15)
+    }
+  })
 })
+

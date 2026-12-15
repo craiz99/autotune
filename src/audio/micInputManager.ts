@@ -125,12 +125,15 @@ export class MicInputManager {
   private onStreamReplacedCallback: ((stream: MediaStream | null) => void) | null = null
 
   private diagnostics: MicDiagnosticsState
+  private readonly isIPadOS: boolean
 
   constructor() {
+    this.isIPadOS =
+      typeof navigator !== 'undefined' &&
+      (/iPad/i.test(navigator.userAgent ?? '') ||
+        (navigator.platform === 'MacIntel' && (navigator.maxTouchPoints ?? 0) > 1))
     const isMacOS =
-      typeof window !== 'undefined' && window.intonApi
-        ? window.intonApi.platform === 'darwin'
-        : typeof navigator !== 'undefined' && /mac/i.test(navigator.platform ?? '')
+      typeof window !== 'undefined' && Boolean(window.intonApi && window.intonApi.platform === 'darwin')
     const isDev = typeof window !== 'undefined' && Boolean(window.intonApi?.isDev)
 
     this.diagnostics = {
@@ -460,6 +463,14 @@ export class MicInputManager {
   }
 
   private async openMediaStream(gen: number): Promise<MediaStream | null> {
+    if (typeof window !== 'undefined' && window.isSecureContext === false) {
+      this.updateDiagnostics({
+        errorMessage:
+          'Microphone recording requires HTTPS (or localhost). Open Inton over HTTPS on iPad — see docs/IPAD.md.',
+      })
+      return null
+    }
+
     if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
       this.updateDiagnostics({
         errorMessage: 'Web Audio microphone capture is unavailable in this environment.',
@@ -548,8 +559,9 @@ export class MicInputManager {
       } else if (errName === 'NotAllowedError' || errName === 'SecurityError') {
         this.updateDiagnostics({
           permissionStatus: 'denied',
-          errorMessage:
-            'Microphone access blocked by the operating system. Enable Inton in Privacy & Security → Microphone.',
+          errorMessage: this.isIPadOS
+            ? 'Microphone access was denied. Enable Microphone in iPad Settings → Safari → Microphone.'
+            : 'Microphone access blocked by the operating system. Enable Inton in Privacy & Security → Microphone.',
         })
         return null
       } else {

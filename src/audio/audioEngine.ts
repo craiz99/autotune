@@ -26,6 +26,7 @@ import type {
   Track,
 } from '../shared/types'
 import { decodeWav, encodeWav } from '../shared/wavCodec'
+import { createStoreZip, readStoreZip } from '../shared/zipStore'
 import {
   createTrack,
   generateId,
@@ -87,10 +88,13 @@ export function computeLatencyCompensation(
   }
 }
 
+type PlaybackSourceRole = 'normal' | 'lr-dry' | 'lr-wet'
+
 interface ActivePlaybackSource {
   trackId: string
   clipId: string
   assetId: string
+  role: PlaybackSourceRole
   clip: Clip
   src: AudioBufferSourceNode
   gain: GainNode
@@ -300,6 +304,11 @@ export class AudioEngine {
         this.schedulePitchRendersForProject()
       }
 
+      if (state.lrCompareTrackId !== prevState.lrCompareTrackId) {
+        this.syncTracksWithStore()
+        this.reconcileLrComparePlayback(prevState.lrCompareTrackId, state.lrCompareTrackId)
+      }
+
       if (
         state.project !== prevState.project ||
         state.past !== prevState.past ||
@@ -433,14 +442,57 @@ export class AudioEngine {
     return buf
   }
 
+  private configureAudioSession(sessionType: 'playback' | 'play-and-record'): void {
+    try {
+      const nav =
+        typeof navigator !== 'undefined'
+          ? (navigator as unknown as { audioSession?: { type: string } })
+          : null
+      if (nav?.audioSession && 'type' in nav.audioSession) {
+        nav.audioSession.type = sessionType
+      }
+    } catch {
+      // Ignore unsupported audioSession APIs
+    }
+  }
+
   private createAudioContextGraph(): AudioContext {
-    const ctx = new AudioContext({ latencyHint: 'interactive' })
+    const AudioCtxCtor =
+      typeof window !== 'undefined'
+        ? (window.AudioContext ??
+          (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext)
+        : AudioContext
+    if (!AudioCtxCtor) {
+      throw new Error('Web Audio API is unavailable in this browser.')
+    }
+    const ctx = new AudioCtxCtor({ latencyHint: 'interactive' })
     this.ctx = ctx
     this.sharedRoomIR = this.createRoomIrBuffer(ctx)
     this.masterGraph = buildMasterGraph(ctx, true)
     this.syncTracksWithStore()
     this.micManager.updateAudioContextStats(ctx.sampleRate, ctx.outputLatency ?? 0)
     return ctx
+  }
+
+  /**
+   * Synchronous gesture-entry unlock for iPadOS Safari so AudioContext creation/resume
+   * happens inside the direct user tap handler before any `await`.
+   */
+  unlockAudioSync(): void {
+    this.init()
+    if (typeof window === 'undefined') return
+    this.configureAudioSession('playback')
+    if (!this.ctx || this.ctx.state === 'closed') {
+      try {
+        this.createAudioContextGraph()
+      } catch {
+        return
+      }
+    }
+    const st = this.ctx ? (this.ctx.state as string) : ''
+    if (this.ctx && (st === 'suspended' || st === 'interrupted')) {
+      void this.ctx.resume().catch(() => undefined)
+    }
   }
 
   private async ensureAudioContextCreated(): Promise<AudioContext> {
@@ -456,6 +508,8 @@ export class AudioEngine {
   /**
    * 150ms `AudioContext.currentTime` advance watchdog serialized through `contextInitPromise`
    * so concurrent calls never race or leak parallel AudioContexts.
+   * On non-Electron browsers (e.g. iPadOS Safari), skips destructive close/recreate after `await`
+   * so user-gesture audio unlock is preserved.
    */
   private async ensureRunningContext(): Promise<AudioContext> {
     if (this.contextInitPromise) {
@@ -464,13 +518,19 @@ export class AudioEngine {
 
     const initRun = (async (): Promise<AudioContext> => {
       let ctx = await this.ensureAudioContextCreated()
-      if (ctx.state === 'suspended') {
+      const stateStr = ctx.state as string
+      if (stateStr === 'suspended' || stateStr === 'interrupted') {
         await ctx.resume()
       }
 
-      const healthy = await this.checkCurrentTimeAdvances(ctx)
-      if (!healthy) {
-        ctx = await this.rebuildAudioContextInternal()
+      const isElectronDesktop = typeof window !== 'undefined' && Boolean(window.intonApi)
+      if (isElectronDesktop) {
+        const healthy = await this.checkCurrentTimeAdvances(ctx)
+        if (!healthy) {
+          ctx = await this.rebuildAudioContextInternal()
+        }
+      } else if ((ctx.state as string) !== 'running') {
+        await ctx.resume().catch(() => undefined)
       }
 
       this.micManager.updateAudioContextStats(ctx.sampleRate, ctx.outputLatency ?? 0)
@@ -500,6 +560,7 @@ export class AudioEngine {
   private async verifyContextHealth(): Promise<void> {
     if (this.contextInitPromise) return
     if (!this.ctx || this.ctx.state !== 'running') return
+    if (typeof window === 'undefined' || !window.intonApi) return
     const healthy = await this.checkCurrentTimeAdvances(this.ctx)
     if (!healthy && !this.contextInitPromise) {
       await this.rebuildAudioContext()
@@ -535,7 +596,8 @@ export class AudioEngine {
     this.teardownAudioGraph()
 
     const ctx = this.createAudioContextGraph()
-    if (ctx.state === 'suspended') {
+    const st = ctx.state as string
+    if (st === 'suspended' || st === 'interrupted') {
       await ctx.resume()
     }
     await this.ensureRecorderWorkletLoaded(ctx)
@@ -567,18 +629,41 @@ export class AudioEngine {
     if (!ctx.audioWorklet) {
       throw new Error('AudioWorklet is unavailable in this browser context.')
     }
-    await ctx.audioWorklet.addModule('/worklets/recorderWorklet.js')
+    const baseHref =
+      typeof document !== 'undefined' && document.baseURI
+        ? document.baseURI
+        : typeof window !== 'undefined'
+          ? window.location.href
+          : 'http://localhost/'
+    const workletUrl = new URL('./worklets/recorderWorklet.js', baseHref).href
+    await ctx.audioWorklet.addModule(workletUrl)
     this.workletLoadedCtx = ctx
+  }
+
+  private isTrackInLrCompare(trackId: string): boolean {
+    const { project, lrCompareTrackId } = useDawStore.getState()
+    return (
+      lrCompareTrackId !== null &&
+      lrCompareTrackId === trackId &&
+      project.tracks.some((t) => t.id === trackId)
+    )
   }
 
   syncTracksWithStore(): void {
     if (!this.ctx || !this.masterGraph) return
-    const { project } = useDawStore.getState()
+    const { project, lrCompareTrackId } = useDawStore.getState()
     const validIds = new Set<string>()
+    const hasValidLrCompare =
+      lrCompareTrackId !== null && project.tracks.some((t) => t.id === lrCompareTrackId)
 
     for (const track of project.tracks) {
       validIds.add(track.id)
-      const audible = isTrackAudible(project.tracks, track)
+      const isLrCompareTrack = hasValidLrCompare && track.id === lrCompareTrackId
+      // Live L/R Compare auto-solos the compared track without mutating project Mute/Solo or WAV export
+      const audible = hasValidLrCompare
+        ? isLrCompareTrack && !track.muted
+        : isTrackAudible(project.tracks, track)
+
       let strip = this.trackStrips.get(track.id)
       if (!strip) {
         strip = buildTrackStripGraph(
@@ -592,11 +677,13 @@ export class AudioEngine {
           this.sharedRoomIR,
           true,
         )
+        strip.setLrCompareMode(isLrCompareTrack, true)
         strip.output.connect(this.masterGraph.input)
         this.trackStrips.set(track.id, strip)
       } else {
         strip.updateTone(track.tone, false)
         strip.updateMix(track.volume, track.pan, audible, false)
+        strip.setLrCompareMode(isLrCompareTrack, false)
       }
     }
 
@@ -797,16 +884,70 @@ export class AudioEngine {
     }
   }
 
+  private scheduleSingleSource(
+    trackId: string,
+    clip: Clip,
+    buffer: AudioBuffer,
+    destination: AudioNode,
+    role: PlaybackSourceRole,
+    gainScale: number,
+    when: number,
+    offset: number,
+    duration: number,
+    fadeInSec?: number,
+  ): void {
+    if (!this.ctx) return
+
+    const src = this.ctx.createBufferSource()
+    src.buffer = buffer
+
+    const clipGain = this.ctx.createGain()
+    const fadeIn =
+      fadeInSec !== undefined
+        ? Math.min(fadeInSec, duration * 0.4)
+        : Math.min(EDGE_MICRO_FADE_SEC, duration * 0.25)
+    const fadeOut = Math.min(EDGE_MICRO_FADE_SEC, duration * 0.25)
+    clipGain.gain.setValueAtTime(0, when)
+    clipGain.gain.linearRampToValueAtTime(gainScale, when + fadeIn)
+    clipGain.gain.setValueAtTime(gainScale, Math.max(when + fadeIn, when + duration - fadeOut))
+    clipGain.gain.linearRampToValueAtTime(0, when + duration)
+
+    src.connect(clipGain)
+    clipGain.connect(destination)
+
+    const record: ActivePlaybackSource = {
+      trackId,
+      clipId: clip.id,
+      assetId: clip.assetId,
+      role,
+      clip,
+      src,
+      gain: clipGain,
+    }
+    this.activeSources.add(record)
+
+    src.onended = () => {
+      this.activeSources.delete(record)
+      try {
+        src.disconnect()
+        clipGain.disconnect()
+      } catch {
+        // Ignore
+      }
+    }
+
+    src.start(when, offset, duration)
+  }
+
   private scheduleClipSource(
     track: Track,
     clip: Clip,
     strip: TrackStripGraph,
     fromSongSec: number,
     startAudioTime: number,
+    fadeInOverrideSec?: number,
   ): void {
     if (!this.ctx) return
-    const buffer = this.resolvePlaybackBuffer(track, clip.assetId)
-    if (!buffer) return
 
     const clipStart = clip.timelineStart
     const clipEnd = clip.timelineStart + clip.duration
@@ -827,45 +968,112 @@ export class AudioEngine {
       duration = clip.duration - elapsed
     }
 
+    const fadeIn = clipStart >= fromSongSec ? undefined : fadeInOverrideSec
+
+    if (this.isTrackInLrCompare(track.id)) {
+      const dry = this.bufferPool.getDryBuffer(clip.assetId)
+      const wet = this.resolvePlaybackBuffer(track, clip.assetId) ?? dry
+      if (!dry || !wet) return
+
+      const maxAvailable = Math.min(dry.duration, wet.duration) - offset
+      if (maxAvailable <= 0.001) return
+      const clampedDur = Math.min(duration, maxAvailable)
+      if (clampedDur <= 0.001) return
+
+      // Mono inputs gain +3.01 dB through StereoPannerNode(0) once merged to stereo;
+      // scale by 1/sqrt(2) for exact 0.0 dB loudness-neutral L/R comparison.
+      const dryScale = dry.numberOfChannels === 1 ? Math.SQRT1_2 : 1.0
+      const wetScale = wet.numberOfChannels === 1 ? Math.SQRT1_2 : 1.0
+
+      this.scheduleSingleSource(
+        track.id,
+        clip,
+        dry,
+        strip.lrCompareInputL,
+        'lr-dry',
+        dryScale,
+        when,
+        offset,
+        clampedDur,
+        fadeIn,
+      )
+      this.scheduleSingleSource(
+        track.id,
+        clip,
+        wet,
+        strip.lrCompareInputR,
+        'lr-wet',
+        wetScale,
+        when,
+        offset,
+        clampedDur,
+        fadeIn,
+      )
+      return
+    }
+
+    const buffer = this.resolvePlaybackBuffer(track, clip.assetId)
+    if (!buffer) return
+
     const maxAvailable = buffer.duration - offset
     if (maxAvailable <= 0.001) return
-    duration = Math.min(duration, maxAvailable)
-    if (duration <= 0.001) return
+    const clampedDur = Math.min(duration, maxAvailable)
+    if (clampedDur <= 0.001) return
 
-    const src = this.ctx.createBufferSource()
-    src.buffer = buffer
-
-    const clipGain = this.ctx.createGain()
-    const fade = Math.min(EDGE_MICRO_FADE_SEC, duration * 0.25)
-    clipGain.gain.setValueAtTime(0, when)
-    clipGain.gain.linearRampToValueAtTime(1, when + fade)
-    clipGain.gain.setValueAtTime(1, Math.max(when + fade, when + duration - fade))
-    clipGain.gain.linearRampToValueAtTime(0, when + duration)
-
-    src.connect(clipGain)
-    clipGain.connect(strip.input)
-
-    const record: ActivePlaybackSource = {
-      trackId: track.id,
-      clipId: clip.id,
-      assetId: clip.assetId,
+    this.scheduleSingleSource(
+      track.id,
       clip,
-      src,
-      gain: clipGain,
-    }
-    this.activeSources.add(record)
+      buffer,
+      strip.input,
+      'normal',
+      1.0,
+      when,
+      offset,
+      clampedDur,
+      fadeIn,
+    )
+  }
 
-    src.onended = () => {
-      this.activeSources.delete(record)
-      try {
-        src.disconnect()
-        clipGain.disconnect()
-      } catch {
-        // Ignore
+  private reconcileLrComparePlayback(
+    prevTrackId: string | null,
+    nextTrackId: string | null,
+  ): void {
+    const state = useDawStore.getState()
+    if (
+      !this.ctx ||
+      !state.isPlaying ||
+      state.isRecording ||
+      state.isCountingIn ||
+      this.telemetry.isScrubbing
+    ) {
+      return
+    }
+
+    const affected = new Set<string>()
+    if (prevTrackId) affected.add(prevTrackId)
+    if (nextTrackId) affected.add(nextTrackId)
+    if (affected.size === 0) return
+
+    const now = this.ctx.currentTime
+    const swapAt = Math.max(this.originAudioTime, now + 0.005)
+    const swapSongSec = Math.max(
+      this.originSongSec,
+      this.originSongSec + (swapAt - this.originAudioTime),
+    )
+
+    for (const trackId of affected) {
+      for (const rec of Array.from(this.activeSources)) {
+        if (rec.trackId === trackId) {
+          this.fadeAndDisconnectSource(rec, swapAt, HOTSWAP_CROSSFADE_SEC)
+        }
+      }
+      const track = state.project.tracks.find((t) => t.id === trackId)
+      const strip = this.trackStrips.get(trackId)
+      if (!track || !strip) continue
+      for (const clip of track.clips) {
+        this.scheduleClipSource(track, clip, strip, swapSongSec, swapAt, HOTSWAP_CROSSFADE_SEC)
       }
     }
-
-    src.start(when, offset, duration)
   }
 
   private scheduleAllClips(fromSongSec: number, startAudioTime: number): void {
@@ -892,6 +1100,7 @@ export class AudioEngine {
 
   /**
    * 15ms crossfade hot-swap when pitchWorker finishes rendering a clip while live playback is running.
+   * When L/R Compare is active on `trackId`, ONLY swaps `'lr-wet'` (Right channel) so `'lr-dry'` (Left) stays untouched.
    */
   private hotSwapPlayingSources(trackId: string, assetId: string, nextBuffer: AudioBuffer): void {
     const state = useDawStore.getState()
@@ -915,8 +1124,13 @@ export class AudioEngine {
     const swapAt = Math.max(this.originAudioTime, now + 0.005)
     const swapSongSec = this.originSongSec + (swapAt - this.originAudioTime)
 
+    const isLrTrack = this.isTrackInLrCompare(trackId)
+    const targetRole: PlaybackSourceRole = isLrTrack ? 'lr-wet' : 'normal'
+    const destination: AudioNode = isLrTrack ? strip.lrCompareInputR : strip.input
+    const gainScale = isLrTrack && nextBuffer.numberOfChannels === 1 ? Math.SQRT1_2 : 1.0
+
     const matching = Array.from(this.activeSources).filter(
-      (s) => s.trackId === trackId && s.assetId === assetId,
+      (s) => s.trackId === trackId && s.assetId === assetId && s.role === targetRole,
     )
 
     for (const oldRec of matching) {
@@ -951,44 +1165,23 @@ export class AudioEngine {
       newDuration = Math.min(newDuration, maxAvail)
       if (newDuration <= 0.005) continue
 
-      // Create replacement source with 15ms fade-in and 5ms tail micro-fade
-      const newSrc = this.ctx.createBufferSource()
-      newSrc.buffer = nextBuffer
-      const newGain = this.ctx.createGain()
-
       const fadeIn =
         clipStart > swapSongSec
           ? Math.min(EDGE_MICRO_FADE_SEC, newDuration * 0.25)
           : Math.min(HOTSWAP_CROSSFADE_SEC, newDuration * 0.4)
-      const fadeOut = Math.min(EDGE_MICRO_FADE_SEC, newDuration * 0.25)
 
-      newGain.gain.setValueAtTime(0, newWhen)
-      newGain.gain.linearRampToValueAtTime(1, newWhen + fadeIn)
-      newGain.gain.setValueAtTime(1, Math.max(newWhen + fadeIn, newWhen + newDuration - fadeOut))
-      newGain.gain.linearRampToValueAtTime(0, newWhen + newDuration)
-
-      newSrc.connect(newGain)
-      newGain.connect(strip.input)
-
-      const newRec: ActivePlaybackSource = {
+      this.scheduleSingleSource(
         trackId,
-        clipId: clip.id,
-        assetId,
         clip,
-        src: newSrc,
-        gain: newGain,
-      }
-      this.activeSources.add(newRec)
-      newSrc.onended = () => {
-        this.activeSources.delete(newRec)
-        try {
-          newSrc.disconnect()
-          newGain.disconnect()
-        } catch {
-          // Ignore
-        }
-      }
-      newSrc.start(newWhen, newOffset, newDuration)
+        nextBuffer,
+        destination,
+        targetRole,
+        gainScale,
+        newWhen,
+        newOffset,
+        newDuration,
+        fadeIn,
+      )
 
       // Smoothly crossfade out old source over 15ms, stop, and disconnect via onended
       this.fadeAndDisconnectSource(oldRec, swapAt, HOTSWAP_CROSSFADE_SEC)
@@ -1552,6 +1745,10 @@ export class AudioEngine {
     if (this.isStartingRecord || this.isStoppingRecord || store.isRecording || store.isCountingIn) {
       return
     }
+    if (store.lrCompareTrackId !== null) {
+      store.setLrCompareTrackId(null)
+    }
+    this.configureAudioSession('play-and-record')
 
     const myGen = ++this.transportGen
     this.isStartingRecord = true
@@ -1814,6 +2011,7 @@ export class AudioEngine {
       this.micManager.releaseLease('record')
       if (!this.micManager.hasActiveStream()) {
         this.disconnectMicNodes()
+        this.configureAudioSession('playback')
       }
 
       this.resetOutputMeters()
@@ -2588,14 +2786,223 @@ export class AudioEngine {
     this.schedulePitchRendersForProject(true)
   }
 
+  private triggerBrowserDownload(bytes: Uint8Array, filename: string, mimeType: string): void {
+    if (typeof document === 'undefined') return
+    const copy = new Uint8Array(bytes.byteLength)
+    copy.set(bytes)
+    const blob = new Blob([copy.buffer], { type: mimeType })
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = filename
+    a.rel = 'noopener'
+    a.style.display = 'none'
+    document.body.appendChild(a)
+    a.click()
+    document.body.removeChild(a)
+    // Defer revoke by 10s so iPadOS Safari / WebKit finishes reading the Blob before invalidation
+    setTimeout(() => URL.revokeObjectURL(url), 10_000)
+  }
+
+  private async saveProjectInBrowser(): Promise<void> {
+    try {
+      const savedProjectRef = useDawStore.getState().project
+      const requiredAssetIds = Object.keys(savedProjectRef.assets)
+      const encoder = new TextEncoder()
+      const entries = new Map<string, Uint8Array>()
+      entries.set('project.json', encoder.encode(JSON.stringify(savedProjectRef, null, 2)))
+
+      for (const assetId of requiredAssetIds) {
+        const buffer = this.bufferPool.getDryBuffer(assetId)
+        if (!buffer) {
+          throw new Error(`Missing audio buffer for asset ${assetId}`)
+        }
+        const channels: Float32Array[] = []
+        for (let ch = 0; ch < buffer.numberOfChannels; ch++) {
+          channels.push(buffer.getChannelData(ch))
+        }
+        entries.set(`assets/${assetId}.wav`, encodeWav(channels, buffer.sampleRate, 32))
+      }
+
+      const zipBytes = createStoreZip(entries)
+      const baseName =
+        savedProjectRef.name.replace(/[/\\:*?"<>|]/g, '_').trim() || 'Untitled Session'
+      const filename = baseName.toLowerCase().endsWith('.inton') ? baseName : `${baseName}.inton`
+      this.triggerBrowserDownload(zipBytes, filename, 'application/octet-stream')
+
+      const currentState = useDawStore.getState()
+      if (currentState.project === savedProjectRef) {
+        currentState.markProjectSaved(savedProjectRef.name, requiredAssetIds)
+      }
+      currentState.setActiveBanner({
+        type: 'info',
+        message: `Saved project archive: ${filename}`,
+      })
+    } catch (err) {
+      useDawStore.getState().setActiveBanner({
+        type: 'error',
+        message: err instanceof Error ? err.message : 'Failed to save project.',
+      })
+    }
+  }
+
+  private pickFileInBrowser(): Promise<File | null> {
+    return new Promise((resolve) => {
+      if (typeof document === 'undefined') {
+        resolve(null)
+        return
+      }
+      const input = document.createElement('input')
+      input.type = 'file'
+      // Intentionally omit `accept` so iPadOS Files never grays out custom `.inton` archives
+      input.style.display = 'none'
+      let settled = false
+      let focusTimer: ReturnType<typeof setTimeout> | null = null
+
+      const finish = (file: File | null) => {
+        if (settled) return
+        settled = true
+        if (focusTimer !== null) {
+          clearTimeout(focusTimer)
+          focusTimer = null
+        }
+        window.removeEventListener('focus', onWindowFocus)
+        input.remove()
+        resolve(file)
+      }
+
+      const onWindowFocus = () => {
+        // Fallback for browsers (including Safari) that do not fire `cancel` when dismissing the picker
+        focusTimer = setTimeout(() => {
+          finish(input.files?.[0] ?? null)
+        }, 500)
+      }
+
+      input.addEventListener('change', () => {
+        finish(input.files?.[0] ?? null)
+      })
+      input.addEventListener('cancel', () => {
+        finish(null)
+      })
+      window.addEventListener('focus', onWindowFocus)
+      document.body.appendChild(input)
+      input.click()
+    })
+  }
+
+  private async openProjectInBrowser(): Promise<void> {
+    const file = await this.pickFileInBrowser()
+    if (!file) return
+
+    const MAX_PROJECT_BYTES = 512 * 1024 * 1024
+    if (file.size > MAX_PROJECT_BYTES) {
+      useDawStore.getState().setActiveBanner({
+        type: 'error',
+        message: 'Project file exceeds the 512 MB browser limit.',
+      })
+      return
+    }
+
+    try {
+      const arrayBuf = await file.arrayBuffer()
+      const bytes = new Uint8Array(arrayBuf)
+      if (bytes.byteLength < 22) {
+        throw new Error('Selected file is not a valid .inton project archive.')
+      }
+      const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+      if (view.getUint32(0, true) !== 0x04034b50) {
+        throw new Error('Selected file is not a valid .inton project archive.')
+      }
+
+      const entryByName = readStoreZip(bytes)
+      const projectData = entryByName.get('project.json')
+      if (!projectData) {
+        throw new Error('Invalid .inton archive: missing project.json.')
+      }
+
+      const projectJson = new TextDecoder().decode(projectData)
+      const parsed = JSON.parse(projectJson) as Project
+      if (!parsed || typeof parsed !== 'object') {
+        throw new Error('Invalid .inton project file: malformed JSON root.')
+      }
+      if (parsed.schemaVersion !== PROJECT_SCHEMA_VERSION) {
+        throw new Error(`Unsupported project version: ${String(parsed.schemaVersion)}`)
+      }
+      if (
+        !Array.isArray(parsed.tracks) ||
+        !parsed.tracks.every((t) => t !== null && typeof t === 'object' && Array.isArray(t.clips)) ||
+        parsed.assets === null ||
+        typeof parsed.assets !== 'object' ||
+        Array.isArray(parsed.assets)
+      ) {
+        throw new Error('Invalid .inton project file: corrupted tracks or assets metadata.')
+      }
+
+      const preState = useDawStore.getState()
+      if (preState.isRecording || preState.isCountingIn || preState.isExportModalOpen) {
+        throw new Error('Stop recording or close the export dialog before opening another project.')
+      }
+
+      const ctx = await this.ensureAudioContextCreated()
+
+      const loadedBuffers = new Map<string, AudioBuffer>()
+      const assetIds = Object.keys(parsed.assets)
+      for (const assetId of assetIds) {
+        const wavData = entryByName.get(`assets/${assetId}.wav`)
+        if (!wavData) {
+          throw new Error(`Invalid .inton archive: missing assets/${assetId}.wav.`)
+        }
+        const decoded = decodeWav(wavData)
+        const numFrames = decoded.channels[0]?.length ?? 0
+        const buf = ctx.createBuffer(decoded.channels.length, numFrames, decoded.sampleRate)
+        for (let ch = 0; ch < decoded.channels.length; ch++) {
+          buf.getChannelData(ch).set(decoded.channels[ch])
+        }
+        loadedBuffers.set(assetId, buf)
+      }
+
+      const currentState = useDawStore.getState()
+      if (currentState.isRecording || currentState.isCountingIn || currentState.isExportModalOpen) {
+        throw new Error('Stop recording or close the export dialog before opening another project.')
+      }
+      if (currentState.isPlaying) {
+        this.stop()
+      }
+
+      const cleanFileName = file.name.replace(/\.inton$/i, '').trim()
+      if (cleanFileName) {
+        parsed.name = cleanFileName
+      }
+
+      const loaded = useDawStore.getState().loadProject(parsed, assetIds)
+      if (!loaded) {
+        throw new Error('Stop recording before opening another project.')
+      }
+
+      this.telemetry.isScrubbing = false
+      this.scrubWasPlaying = false
+      this.resetPitchRenderState()
+      this.bufferPool.clearAll()
+      for (const [assetId, buf] of loadedBuffers.entries()) {
+        this.bufferPool.setDryBuffer(assetId, buf)
+      }
+
+      this.telemetry.playheadSec = 0
+      this.syncTracksWithStore()
+      this.schedulePitchRendersForProject(true)
+    } catch (err) {
+      useDawStore.getState().setActiveBanner({
+        type: 'error',
+        message: err instanceof Error ? err.message : 'Failed to open project file.',
+      })
+    }
+  }
+
   async saveProject(saveAs: boolean): Promise<void> {
     this.init()
     const api = window.intonApi
     if (!api) {
-      useDawStore.getState().setActiveBanner({
-        type: 'warning',
-        message: 'Project file saving requires the Inton desktop application.',
-      })
+      await this.saveProjectInBrowser()
       return
     }
 
@@ -2793,13 +3200,6 @@ export class AudioEngine {
   async openProject(): Promise<void> {
     this.init()
     const api = window.intonApi
-    if (!api) {
-      useDawStore.getState().setActiveBanner({
-        type: 'warning',
-        message: 'Opening .inton projects requires the Inton desktop application.',
-      })
-      return
-    }
 
     if (this.openOperationInFlight) {
       useDawStore.getState().setActiveBanner({
@@ -2818,6 +3218,11 @@ export class AudioEngine {
       }
       this.telemetry.isScrubbing = false
       this.scrubWasPlaying = false
+
+      if (!api) {
+        await this.openProjectInBrowser()
+        return
+      }
 
       const openRes = await api.openProject()
       await this.openProjectFromTransfer(openRes)
@@ -2952,14 +3357,14 @@ export class AudioEngine {
           message: `Exported stereo WAV: ${commitRes.savedName ?? options.filename}`,
         })
       } else if (typeof document !== 'undefined') {
-        // Browser preview fallback download
-        const blob = new Blob([wavBytes.buffer as ArrayBuffer], { type: 'audio/wav' })
-        const url = URL.createObjectURL(blob)
-        const a = document.createElement('a')
-        a.href = url
-        a.download = options.filename.endsWith('.wav') ? options.filename : `${options.filename}.wav`
-        a.click()
-        URL.revokeObjectURL(url)
+        const filename = options.filename.endsWith('.wav')
+          ? options.filename
+          : `${options.filename}.wav`
+        this.triggerBrowserDownload(wavBytes, filename, 'audio/wav')
+        useDawStore.getState().setActiveBanner({
+          type: 'info',
+          message: `Exported stereo WAV: ${filename}`,
+        })
       }
     } catch (err) {
       if (api && transferId) {
