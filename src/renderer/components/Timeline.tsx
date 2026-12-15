@@ -3,6 +3,7 @@ import { audioEngine } from '../../audio/audioEngine'
 import { useDawStore } from '../../store/dawStore'
 import { importAudioFromDialog, importAudioFromFile } from '../utils/importAudio'
 import { ClipView } from './ClipView'
+import { Dial } from './Dial'
 import { TrackHeader } from './TrackHeader'
 
 export const TIMELINE_LEAD_IN_PX = 12
@@ -15,7 +16,15 @@ export interface TimelineProps {
   masterMeterRRef: React.MutableRefObject<HTMLDivElement | null>
   liveRecClipRef: React.MutableRefObject<HTMLDivElement | null>
   liveRecCanvasRef: React.MutableRefObject<HTMLCanvasElement | null>
+  isMobile?: boolean
+  isMobileLandscape?: boolean
   onScrubFrame?: () => void
+}
+
+function formatPanCompact(pan: number): string {
+  if (Math.abs(pan) < 0.03) return 'C'
+  const pct = Math.round(Math.abs(pan) * 100)
+  return pan < 0 ? `L${pct}` : `R${pct}`
 }
 
 function getBarTiming(bpm: number, timeSignature: string): {
@@ -50,6 +59,8 @@ export const Timeline: React.FC<TimelineProps> = ({
   masterMeterRRef,
   liveRecClipRef,
   liveRecCanvasRef,
+  isMobile = false,
+  isMobileLandscape = false,
   onScrubFrame,
 }) => {
   const tracks = useDawStore((s) => s.project.tracks)
@@ -63,10 +74,15 @@ export const Timeline: React.FC<TimelineProps> = ({
   const isCountingIn = useDawStore((s) => s.isCountingIn)
 
   const addTrack = useDawStore((s) => s.addTrack)
+  const deleteTrack = useDawStore((s) => s.deleteTrack)
   const selectTrack = useDawStore((s) => s.selectTrack)
+  const setTrackVolume = useDawStore((s) => s.setTrackVolume)
+  const setTrackPan = useDawStore((s) => s.setTrackPan)
   const setZoomPxPerSec = useDawStore((s) => s.setZoomPxPerSec)
   const splitClipAt = useDawStore((s) => s.splitClipAt)
   const deleteClip = useDawStore((s) => s.deleteClip)
+  const beginTransaction = useDawStore((s) => s.beginTransaction)
+  const commitTransaction = useDawStore((s) => s.commitTransaction)
 
   const headerScrollRef = useRef<HTMLDivElement | null>(null)
   const lanesScrollRef = useRef<HTMLDivElement | null>(null)
@@ -75,6 +91,8 @@ export const Timeline: React.FC<TimelineProps> = ({
   const syncingTargetRef = useRef<'headers' | 'lanes' | null>(null)
   const syncResetRafRef = useRef<number | null>(null)
   const prevTrackCountRef = useRef<number>(tracks.length)
+  const mobileVolDraggingRef = useRef(false)
+  const pinchZoomRef = useRef<{ initialDist: number; initialZoom: number } | null>(null)
 
   const scrubRef = useRef<{
     active: boolean
@@ -95,6 +113,54 @@ export const Timeline: React.FC<TimelineProps> = ({
   const [dragTargetTrackId, setDragTargetTrackId] = useState<string | null>(null)
 
   const isBusyRecording = isRecording || isCountingIn
+
+  const endMobileVolDrag = useCallback(() => {
+    if (!mobileVolDraggingRef.current) return
+    mobileVolDraggingRef.current = false
+    commitTransaction()
+  }, [commitTransaction])
+
+  useEffect(() => {
+    window.addEventListener('blur', endMobileVolDrag)
+    return () => {
+      window.removeEventListener('blur', endMobileVolDrag)
+      endMobileVolDrag()
+    }
+  }, [endMobileVolDrag])
+
+  const handleLanesTouchStart = useCallback(
+    (e: React.TouchEvent<HTMLDivElement>) => {
+      if (e.touches.length === 2) {
+        const dx = e.touches[0].clientX - e.touches[1].clientX
+        const dy = e.touches[0].clientY - e.touches[1].clientY
+        pinchZoomRef.current = {
+          initialDist: Math.max(10, Math.hypot(dx, dy)),
+          initialZoom: zoomPxPerSec,
+        }
+      }
+    },
+    [zoomPxPerSec],
+  )
+
+  const handleLanesTouchMove = useCallback(
+    (e: React.TouchEvent<HTMLDivElement>) => {
+      if (e.touches.length === 2 && pinchZoomRef.current) {
+        const dx = e.touches[0].clientX - e.touches[1].clientX
+        const dy = e.touches[0].clientY - e.touches[1].clientY
+        const dist = Math.hypot(dx, dy)
+        const scale = dist / pinchZoomRef.current.initialDist
+        const nextZoom = Math.max(40, Math.min(240, Math.round(pinchZoomRef.current.initialZoom * scale)))
+        setZoomPxPerSec(nextZoom)
+      }
+    },
+    [setZoomPxPerSec],
+  )
+
+  const handleLanesTouchEnd = useCallback((e: React.TouchEvent<HTMLDivElement>) => {
+    if (e.touches.length < 2) {
+      pinchZoomRef.current = null
+    }
+  }, [])
 
   const handleDragTrackChange = useCallback(
     (sourceTrackId: string | null, targetTrackId: string | null) => {
@@ -389,17 +455,17 @@ export const Timeline: React.FC<TimelineProps> = ({
         >
           {/* Ruler Corner Header: LAYERS + count + persistent '+' */}
           <div
-            className="flex items-center justify-between px-3 shrink-0 border-b"
+            className={`flex items-center justify-between shrink-0 border-b ${isMobile ? 'px-2' : 'px-3'}`}
             style={{
               height: 'var(--ruler-height)',
               borderColor: 'var(--border-hairline)',
               backgroundColor: 'var(--bg-canvas)',
             }}
           >
-            <div className="flex items-center gap-1.5">
+            <div className="flex items-center gap-1">
               <span
                 style={{
-                  fontSize: '9px',
+                  fontSize: isMobile ? '8.5px' : '9px',
                   fontWeight: 700,
                   letterSpacing: '0.1em',
                   color: 'var(--ink-secondary)',
@@ -449,6 +515,7 @@ export const Timeline: React.FC<TimelineProps> = ({
                 track={track}
                 index={idx}
                 isSelected={track.id === selectedTrackId}
+                isMobile={isMobile}
                 trackMeterElsRef={trackMeterElsRef}
               />
             ))}
@@ -456,7 +523,7 @@ export const Timeline: React.FC<TimelineProps> = ({
             {/* Inline "+ Add Layer" Row directly below the last track */}
             <div
               data-testid="add-layer-row"
-              className="flex items-center justify-between gap-2 px-3"
+              className={`flex items-center justify-between ${isMobile ? 'gap-1 px-1.5' : 'gap-2 px-3'}`}
               style={{
                 height: 54,
                 boxSizing: 'border-box',
@@ -474,9 +541,14 @@ export const Timeline: React.FC<TimelineProps> = ({
                   handleAddVocalLayer()
                 }}
                 className="sw-btn flex-1"
-                style={{ height: 28, padding: '0 8px' }}
+                style={{
+                  height: isMobile ? 26 : 28,
+                  padding: isMobile ? '0 2px' : '0 8px',
+                  fontSize: isMobile ? '8.5px' : undefined,
+                  letterSpacing: isMobile ? '0.04em' : undefined,
+                }}
               >
-                + VOCAL
+                {isMobile ? '+ VOX' : '+ VOCAL'}
               </button>
 
               <button
@@ -489,9 +561,14 @@ export const Timeline: React.FC<TimelineProps> = ({
                   void handleAddAudioLayer()
                 }}
                 className="sw-btn flex-1"
-                style={{ height: 28, padding: '0 8px' }}
+                style={{
+                  height: isMobile ? 26 : 28,
+                  padding: isMobile ? '0 2px' : '0 8px',
+                  fontSize: isMobile ? '8.5px' : undefined,
+                  letterSpacing: isMobile ? '0.04em' : undefined,
+                }}
               >
-                + AUDIO
+                {isMobile ? '+ AUD' : '+ AUDIO'}
               </button>
 
               <input
@@ -514,6 +591,9 @@ export const Timeline: React.FC<TimelineProps> = ({
           ref={lanesScrollRef}
           data-testid="timeline-lanes-scroll"
           onScroll={handleLanesScroll}
+          onTouchStart={isMobile ? handleLanesTouchStart : undefined}
+          onTouchMove={isMobile ? handleLanesTouchMove : undefined}
+          onTouchEnd={isMobile ? handleLanesTouchEnd : undefined}
           className="flex-1 overflow-auto relative"
           style={{ backgroundColor: 'var(--bg-canvas)' }}
         >
@@ -592,9 +672,9 @@ export const Timeline: React.FC<TimelineProps> = ({
                 onKeyDown={handleCapKeyDown}
                 className="playhead-cap absolute bottom-0 left-0 z-30 flex items-end justify-center select-none"
                 style={{
-                  width: 22,
-                  height: 24,
-                  marginLeft: -11,
+                  width: isMobile ? 32 : 22,
+                  height: isMobile ? 28 : 24,
+                  marginLeft: isMobile ? -16 : -11,
                   transform: `translate3d(${TIMELINE_LEAD_IN_PX}px, 0, 0)`,
                   willChange: 'transform',
                   cursor: isBusyRecording ? 'default' : 'grab',
@@ -795,145 +875,349 @@ export const Timeline: React.FC<TimelineProps> = ({
         </div>
       </div>
 
-      {/* Timeline Footer Utility Bar */}
-      <div
-        className="flex items-center justify-between gap-3 px-3.5 shrink-0 border-t"
-        style={{
-          height: 30,
-          backgroundColor: 'var(--bg-canvas)',
-          borderColor: 'var(--border-hairline)',
-        }}
-      >
-        {/* Left: Clip Quick Actions (or subtle workflow hint) */}
-        <div className="flex items-center gap-2 min-w-0">
-          {selectedTrack && selectedClip ? (
-            <div className="flex items-center gap-1.5">
+      {/* Timeline Footer: Contextual Selected-Track Strip on Mobile, Utility Bar on Desktop */}
+      {isMobile ? (
+        <div
+          data-testid="mobile-track-context-bar"
+          className={`shrink-0 border-t px-2.5 ${isMobileLandscape ? 'py-1 flex items-center justify-between gap-2' : 'py-2 flex flex-col gap-1.5'}`}
+          style={{
+            backgroundColor: 'var(--bg-surface)',
+            borderColor: 'var(--border-hairline)',
+          }}
+        >
+          {/* Row 1: Track/Clip Label + Clip/Track Quick Actions + Zoom -/+ */}
+          <div className="flex items-center justify-between gap-1.5 min-w-0">
+            <div className="flex items-center gap-1.5 min-w-0">
+              <span
+                className="truncate"
+                style={{
+                  fontSize: '9.5px',
+                  fontWeight: 800,
+                  letterSpacing: '0.07em',
+                  color: 'var(--ink-primary)',
+                }}
+              >
+                {selectedTrack ? selectedTrack.name : 'NO LAYER'}
+              </span>
+              {selectedClip && !isMobileLandscape && (
+                <span
+                  className="truncate tabular"
+                  style={{ fontSize: '9px', color: 'var(--ink-muted)' }}
+                >
+                  · {selectedClip.name}
+                </span>
+              )}
+            </div>
+
+            <div className="flex items-center gap-1 shrink-0">
+              {selectedTrack && selectedClip && (
+                <>
+                  <button
+                    type="button"
+                    data-testid="btn-split-clip"
+                    disabled={isBusyRecording}
+                    onClick={(e) => {
+                      e.currentTarget.blur()
+                      if (isBusyRecording) return
+                      const currentSec = audioEngine.telemetry.isAudioActive
+                        ? audioEngine.telemetry.playheadSec
+                        : useDawStore.getState().playheadSec
+                      splitClipAt(selectedTrack.id, selectedClip.id, currentSec)
+                    }}
+                    className="sw-btn sw-btn--compact"
+                    style={{ height: 24, padding: '0 7px' }}
+                  >
+                    SPLIT
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="btn-delete-clip"
+                    disabled={isBusyRecording}
+                    onClick={(e) => {
+                      e.currentTarget.blur()
+                      if (isBusyRecording) return
+                      deleteClip(selectedTrack.id, selectedClip.id)
+                    }}
+                    className="sw-btn sw-btn--compact"
+                    style={{ height: 24, padding: '0 7px', color: 'var(--accent-red)' }}
+                  >
+                    DEL
+                  </button>
+                </>
+              )}
+
+              {selectedTrack && !selectedClip && tracks.length > 1 && (
+                <button
+                  type="button"
+                  data-testid="mobile-btn-delete-track"
+                  disabled={isBusyRecording}
+                  aria-label={`Delete track ${selectedTrack.name}`}
+                  onClick={(e) => {
+                    e.currentTarget.blur()
+                    if (isBusyRecording) return
+                    deleteTrack(selectedTrack.id)
+                  }}
+                  className="sw-btn sw-btn--compact"
+                  style={{ height: 24, padding: '0 7px', color: 'var(--accent-red)' }}
+                >
+                  DEL LAYER
+                </button>
+              )}
+
               <button
                 type="button"
-                data-testid="btn-split-clip"
-                disabled={isBusyRecording}
-                title="Split selected clip at playhead (S)"
+                data-testid="mobile-zoom-out"
+                aria-label="Zoom out timeline"
                 onClick={(e) => {
                   e.currentTarget.blur()
-                  if (isBusyRecording) return
-                  const currentSec = audioEngine.telemetry.isAudioActive
-                    ? audioEngine.telemetry.playheadSec
-                    : useDawStore.getState().playheadSec
-                  splitClipAt(selectedTrack.id, selectedClip.id, currentSec)
+                  setZoomPxPerSec(Math.max(40, zoomPxPerSec - 24))
                 }}
-                className="sw-btn sw-btn--compact"
+                className="sw-btn sw-btn--compact tabular"
+                style={{ width: 24, height: 24, padding: 0 }}
               >
-                SPLIT (S)
+                −
               </button>
               <button
                 type="button"
-                data-testid="btn-delete-clip"
-                disabled={isBusyRecording}
-                title="Delete selected clip (Delete)"
+                data-testid="mobile-zoom-in"
+                aria-label="Zoom in timeline"
                 onClick={(e) => {
                   e.currentTarget.blur()
-                  if (isBusyRecording) return
-                  deleteClip(selectedTrack.id, selectedClip.id)
+                  setZoomPxPerSec(Math.min(240, zoomPxPerSec + 24))
                 }}
-                className="sw-btn sw-btn--compact"
+                className="sw-btn sw-btn--compact tabular"
+                style={{ width: 24, height: 24, padding: 0 }}
               >
-                DELETE
+                +
               </button>
             </div>
-          ) : (
-            <span
-              className="truncate"
-              style={{
-                fontSize: '8.5px',
-                fontWeight: 600,
-                letterSpacing: '0.08em',
-                color: 'var(--ink-muted)',
-              }}
-            >
-              DRAG RED HANDLE OR CLICK RULER TO SCRUB · ⇧⌘N NEW LAYER
-            </span>
+          </div>
+
+          {/* Row 2: Selected Track Volume Fader + Pan Dial */}
+          {selectedTrack && (
+            <div className={`flex items-center gap-2.5 ${isMobileLandscape ? 'w-[220px] shrink-0' : 'w-full'}`}>
+              <span
+                style={{
+                  fontSize: '8.5px',
+                  fontWeight: 700,
+                  letterSpacing: '0.08em',
+                  color: 'var(--ink-muted)',
+                }}
+              >
+                VOL
+              </span>
+              <input
+                type="range"
+                aria-label={`Volume for ${selectedTrack.name}`}
+                data-testid="mobile-track-volume"
+                min={0}
+                max={1.5}
+                step={0.01}
+                value={selectedTrack.volume}
+                onPointerDown={() => {
+                  if (!mobileVolDraggingRef.current) {
+                    mobileVolDraggingRef.current = true
+                    beginTransaction()
+                  }
+                }}
+                onPointerUp={endMobileVolDrag}
+                onPointerCancel={endMobileVolDrag}
+                onLostPointerCapture={endMobileVolDrag}
+                onChange={(e) => setTrackVolume(selectedTrack.id, Number(e.target.value))}
+                className="sw-range flex-1 min-w-0"
+              />
+              <span
+                className="tabular shrink-0"
+                style={{ fontSize: '9.5px', fontWeight: 600, color: 'var(--ink-secondary)', minWidth: 32, textAlign: 'right' }}
+              >
+                {Math.round(selectedTrack.volume * 100)}%
+              </span>
+
+              <div
+                aria-hidden="true"
+                className="shrink-0"
+                style={{ width: 1, height: 16, backgroundColor: 'var(--border-hairline)' }}
+              />
+
+              <div className="flex items-center gap-1.5 shrink-0">
+                <span
+                  style={{
+                    fontSize: '8.5px',
+                    fontWeight: 700,
+                    letterSpacing: '0.08em',
+                    color: 'var(--ink-muted)',
+                  }}
+                >
+                  PAN
+                </span>
+                <Dial
+                  label="PAN"
+                  ariaLabel={`Pan for ${selectedTrack.name}`}
+                  value={selectedTrack.pan}
+                  min={-1}
+                  max={1}
+                  step={0.02}
+                  defaultValue={0}
+                  bipolar
+                  size={26}
+                  hideLabel
+                  hideValue
+                  formatValue={formatPanCompact}
+                  onChange={(v) => setTrackPan(selectedTrack.id, v)}
+                  onDragStart={beginTransaction}
+                  onDragEnd={commitTransaction}
+                  testId="mobile-track-pan"
+                />
+                <span
+                  className="tabular"
+                  style={{ fontSize: '9.5px', fontWeight: 700, color: 'var(--ink-primary)', minWidth: 24 }}
+                >
+                  {formatPanCompact(selectedTrack.pan)}
+                </span>
+              </div>
+            </div>
           )}
         </div>
-
-        {/* Right: Compact Master L/R Meters + Zoom Slider */}
-        <div className="flex items-center gap-4 shrink-0">
-          <div className="flex items-center gap-1.5" aria-label="Master output meter">
-            <span
-              style={{
-                fontSize: '8.5px',
-                fontWeight: 700,
-                letterSpacing: '0.08em',
-                color: 'var(--ink-muted)',
-              }}
-            >
-              OUT
-            </span>
-            <div className="flex flex-col gap-0.5" style={{ width: 64 }}>
-              <div
-                className="h-1 rounded-[1px] overflow-hidden"
-                style={{ backgroundColor: 'var(--border-hairline)' }}
-              >
-                <div
-                  ref={masterMeterLRef}
-                  className="h-full w-full"
-                  style={{
-                    backgroundColor: 'var(--ink-primary)',
-                    transformOrigin: 'left center',
-                    transform: 'scaleX(0)',
-                    willChange: 'transform',
+      ) : (
+        <div
+          className="flex items-center justify-between gap-3 px-3.5 shrink-0 border-t"
+          style={{
+            height: 30,
+            backgroundColor: 'var(--bg-canvas)',
+            borderColor: 'var(--border-hairline)',
+          }}
+        >
+          {/* Left: Clip Quick Actions (or subtle workflow hint) */}
+          <div className="flex items-center gap-2 min-w-0">
+            {selectedTrack && selectedClip ? (
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  data-testid="btn-split-clip"
+                  disabled={isBusyRecording}
+                  title="Split selected clip at playhead (S)"
+                  onClick={(e) => {
+                    e.currentTarget.blur()
+                    if (isBusyRecording) return
+                    const currentSec = audioEngine.telemetry.isAudioActive
+                      ? audioEngine.telemetry.playheadSec
+                      : useDawStore.getState().playheadSec
+                    splitClipAt(selectedTrack.id, selectedClip.id, currentSec)
                   }}
-                />
+                  className="sw-btn sw-btn--compact"
+                >
+                  SPLIT (S)
+                </button>
+                <button
+                  type="button"
+                  data-testid="btn-delete-clip"
+                  disabled={isBusyRecording}
+                  title="Delete selected clip (Delete)"
+                  onClick={(e) => {
+                    e.currentTarget.blur()
+                    if (isBusyRecording) return
+                    deleteClip(selectedTrack.id, selectedClip.id)
+                  }}
+                  className="sw-btn sw-btn--compact"
+                >
+                  DELETE
+                </button>
               </div>
-              <div
-                className="h-1 rounded-[1px] overflow-hidden"
-                style={{ backgroundColor: 'var(--border-hairline)' }}
+            ) : (
+              <span
+                className="truncate"
+                style={{
+                  fontSize: '8.5px',
+                  fontWeight: 600,
+                  letterSpacing: '0.08em',
+                  color: 'var(--ink-muted)',
+                }}
               >
+                DRAG RED HANDLE OR CLICK RULER TO SCRUB · ⇧⌘N NEW LAYER
+              </span>
+            )}
+          </div>
+
+          {/* Right: Compact Master L/R Meters + Zoom Slider */}
+          <div className="flex items-center gap-4 shrink-0">
+            <div className="flex items-center gap-1.5" aria-label="Master output meter">
+              <span
+                style={{
+                  fontSize: '8.5px',
+                  fontWeight: 700,
+                  letterSpacing: '0.08em',
+                  color: 'var(--ink-muted)',
+                }}
+              >
+                OUT
+              </span>
+              <div className="flex flex-col gap-0.5" style={{ width: 64 }}>
                 <div
-                  ref={masterMeterRRef}
-                  className="h-full w-full"
-                  style={{
-                    backgroundColor: 'var(--ink-primary)',
-                    transformOrigin: 'left center',
-                    transform: 'scaleX(0)',
-                    willChange: 'transform',
-                  }}
-                />
+                  className="h-1 rounded-[1px] overflow-hidden"
+                  style={{ backgroundColor: 'var(--border-hairline)' }}
+                >
+                  <div
+                    ref={masterMeterLRef}
+                    className="h-full w-full"
+                    style={{
+                      backgroundColor: 'var(--ink-primary)',
+                      transformOrigin: 'left center',
+                      transform: 'scaleX(0)',
+                      willChange: 'transform',
+                    }}
+                  />
+                </div>
+                <div
+                  className="h-1 rounded-[1px] overflow-hidden"
+                  style={{ backgroundColor: 'var(--border-hairline)' }}
+                >
+                  <div
+                    ref={masterMeterRRef}
+                    className="h-full w-full"
+                    style={{
+                      backgroundColor: 'var(--ink-primary)',
+                      transformOrigin: 'left center',
+                      transform: 'scaleX(0)',
+                      willChange: 'transform',
+                    }}
+                  />
+                </div>
               </div>
             </div>
-          </div>
 
-          <div className="flex items-center gap-1.5">
-            <span
-              style={{
-                fontSize: '8.5px',
-                fontWeight: 700,
-                letterSpacing: '0.08em',
-                color: 'var(--ink-muted)',
-              }}
-            >
-              ZOOM
-            </span>
-            <input
-              type="range"
-              aria-label="Timeline horizontal zoom"
-              data-testid="zoom-slider"
-              min={40}
-              max={240}
-              step={4}
-              value={zoomPxPerSec}
-              onChange={(e) => setZoomPxPerSec(Number(e.target.value))}
-              className="sw-range"
-              style={{ width: 88 }}
-            />
-            <span
-              className="tabular"
-              style={{ fontSize: '9px', color: 'var(--ink-secondary)', minWidth: 38, textAlign: 'right' }}
-            >
-              {Math.round(zoomPxPerSec)}px
-            </span>
+            <div className="flex items-center gap-1.5">
+              <span
+                style={{
+                  fontSize: '8.5px',
+                  fontWeight: 700,
+                  letterSpacing: '0.08em',
+                  color: 'var(--ink-muted)',
+                }}
+              >
+                ZOOM
+              </span>
+              <input
+                type="range"
+                aria-label="Timeline horizontal zoom"
+                data-testid="zoom-slider"
+                min={40}
+                max={240}
+                step={4}
+                value={zoomPxPerSec}
+                onChange={(e) => setZoomPxPerSec(Number(e.target.value))}
+                className="sw-range"
+                style={{ width: 88 }}
+              />
+              <span
+                className="tabular"
+                style={{ fontSize: '9px', color: 'var(--ink-secondary)', minWidth: 38, textAlign: 'right' }}
+              >
+                {Math.round(zoomPxPerSec)}px
+              </span>
+            </div>
           </div>
         </div>
-      </div>
+      )}
     </main>
   )
 }

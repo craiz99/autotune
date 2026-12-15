@@ -4,15 +4,29 @@ import type { MenuAction } from '../shared/types'
 import { useDawStore } from '../store/dawStore'
 import { ExportModal } from './components/ExportModal'
 import { InspectorPanel } from './components/InspectorPanel'
+import { MobileProjectSheet } from './components/MobileProjectSheet'
+import { MobileTopBar } from './components/MobileTopBar'
+import { MobileTransportDock } from './components/MobileTransportDock'
 import {
   PITCH_LEFT_GUTTER,
   PITCH_RIGHT_PAD,
   type ContourPlayheadMeta,
+  type PitchViewportState,
 } from './components/PitchContourCanvas'
+import { PitchInspector } from './components/PitchInspector'
 import { StatusBanner } from './components/StatusBanner'
 import { Timeline, TIMELINE_LEAD_IN_PX } from './components/Timeline'
+import { ToneStrip } from './components/ToneStrip'
 import { TopBar } from './components/TopBar'
+import { useViewportMode, type MobileWorkspaceTab } from './hooks/useViewportMode'
 import { importAudioFromDialog } from './utils/importAudio'
+
+const DEFAULT_MOBILE_PITCH_VIEWPORT: PitchViewportState = {
+  timeZoom: 1,
+  timeOffsetSec: 0,
+  pitchZoom: 1,
+  pitchCenterMidi: null,
+}
 
 const MAX_DROP_FILE_BYTES = 500 * 1024 * 1024
 const TEXT_READOUT_INTERVAL_MS = 66 // ~15 Hz throttle for DOM text updates
@@ -60,8 +74,37 @@ export const App: React.FC = () => {
   const isMicPopoverOpen = useDawStore((s) => s.isMicPopoverOpen)
   const zoomPxPerSec = useDawStore((s) => s.zoomPxPerSec)
   const selectedTrackId = useDawStore((s) => s.selectedTrackId)
+  const selectedClipId = useDawStore((s) => s.selectedClipId)
+  const selectedTrack = useDawStore(
+    (s) => s.project.tracks.find((t) => t.id === s.selectedTrackId) ?? s.project.tracks[0] ?? null,
+  )
+
+  const viewportMode = useViewportMode()
+  const isMobile = viewportMode !== 'desktop'
+  const isMobileLandscape = viewportMode === 'mobile-landscape'
 
   const [isDragOver, setIsDragOver] = useState(false)
+  const [mobileTab, setMobileTab] = useState<MobileWorkspaceTab>('tracks')
+  const [isProjectSheetOpen, setIsProjectSheetOpen] = useState(false)
+  const [mobilePitchViewport, setMobilePitchViewport] = useState<PitchViewportState>(
+    DEFAULT_MOBILE_PITCH_VIEWPORT,
+  )
+
+  const inspectedMobileClipId = selectedTrack
+    ? (selectedTrack.clips.find((c) => c.id === selectedClipId)?.id ??
+      selectedTrack.clips[0]?.id ??
+      null)
+    : null
+
+  useEffect(() => {
+    setMobilePitchViewport(DEFAULT_MOBILE_PITCH_VIEWPORT)
+  }, [selectedTrack?.id, inspectedMobileClipId])
+
+  useEffect(() => {
+    if (!isMobile && isProjectSheetOpen) {
+      setIsProjectSheetOpen(false)
+    }
+  }, [isMobile, isProjectSheetOpen])
 
   // Mutable DOM refs driven strictly by the single rAF loop + imperative store subscription outside React
   const timecodeRef = useRef<HTMLSpanElement | null>(null)
@@ -593,38 +636,160 @@ export const App: React.FC = () => {
         rafIdRef.current = null
       }
     }
-  }, [isPlaying, isRecording, isCountingIn, isMicPopoverOpen, zoomPxPerSec, selectedTrackId])
+  }, [
+    isPlaying,
+    isRecording,
+    isCountingIn,
+    isMicPopoverOpen,
+    zoomPxPerSec,
+    selectedTrackId,
+    viewportMode,
+    mobileTab,
+  ])
+
+  const handleNoopToggleExpand = useCallback(() => undefined, [])
 
   return (
     <div
       data-testid="inton-app"
+      data-viewport-mode={viewportMode}
       className="inton-app-shell flex flex-col overflow-hidden"
       style={{ backgroundColor: 'var(--bg-canvas)' }}
     >
-      <TopBar timecodeRef={timecodeRef} micMeterElsRef={micMeterElsRef} />
+      {isMobile ? (
+        <>
+          <MobileTopBar
+            isLandscape={isMobileLandscape}
+            activeTab={mobileTab}
+            onSelectTab={setMobileTab}
+            onOpenProjectSheet={() => setIsProjectSheetOpen(true)}
+            timecodeRef={timecodeRef}
+            micMeterElsRef={micMeterElsRef}
+          />
 
-      <StatusBanner />
+          <StatusBanner />
 
-      <Timeline
-        playheadRef={playheadRef}
-        playheadCapRef={playheadCapRef}
-        trackMeterElsRef={trackMeterElsRef}
-        masterMeterLRef={masterMeterLRef}
-        masterMeterRRef={masterMeterRRef}
-        liveRecClipRef={liveRecClipRef}
-        liveRecCanvasRef={liveRecCanvasRef}
-        onScrubFrame={handleScrubFrame}
-      />
+          <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
+            {mobileTab === 'tracks' ? (
+              <Timeline
+                playheadRef={playheadRef}
+                playheadCapRef={playheadCapRef}
+                trackMeterElsRef={trackMeterElsRef}
+                masterMeterLRef={masterMeterLRef}
+                masterMeterRRef={masterMeterRRef}
+                liveRecClipRef={liveRecClipRef}
+                liveRecCanvasRef={liveRecCanvasRef}
+                isMobile={true}
+                isMobileLandscape={isMobileLandscape}
+                onScrubFrame={handleScrubFrame}
+              />
+            ) : mobileTab === 'pitch' ? (
+              selectedTrack ? (
+                <PitchInspector
+                  track={selectedTrack}
+                  isExpanded={true}
+                  isMobile={true}
+                  isMobileLandscape={isMobileLandscape}
+                  onToggleExpand={handleNoopToggleExpand}
+                  viewport={mobilePitchViewport}
+                  onViewportChange={setMobilePitchViewport}
+                  liveNoteRef={liveNoteRef}
+                  liveCentsRef={liveCentsRef}
+                  pitchPlayheadRef={pitchPlayheadRef}
+                  contourMetaRef={contourMetaRef}
+                  onScrubFrame={handleScrubFrame}
+                />
+              ) : (
+                <div
+                  className="flex-1 flex items-center justify-center p-6 text-center"
+                  style={{
+                    fontSize: '10px',
+                    fontWeight: 600,
+                    letterSpacing: '0.1em',
+                    color: 'var(--ink-muted)',
+                  }}
+                >
+                  ADD A LAYER IN 01 TRACKS TO INSPECT PITCH CORRECTION
+                </div>
+              )
+            ) : selectedTrack ? (
+              <div
+                data-testid="mobile-tone-workspace"
+                className="flex-1 min-h-0 p-2.5 overflow-hidden"
+                style={{ backgroundColor: 'var(--bg-canvas)' }}
+              >
+                <div
+                  className="w-full h-full rounded-[4px] border p-3.5 overflow-hidden"
+                  style={{
+                    backgroundColor: 'var(--bg-surface)',
+                    borderColor: 'var(--border-hairline)',
+                  }}
+                >
+                  <ToneStrip
+                    track={selectedTrack}
+                    isMobile={true}
+                    grReadoutRef={grReadoutRef}
+                    grBarRef={grBarRef}
+                  />
+                </div>
+              </div>
+            ) : (
+              <div
+                className="flex-1 flex items-center justify-center p-6 text-center"
+                style={{
+                  fontSize: '10px',
+                  fontWeight: 600,
+                  letterSpacing: '0.1em',
+                  color: 'var(--ink-muted)',
+                }}
+              >
+                ADD A LAYER IN 01 TRACKS TO SHAPE VOCAL TONE
+              </div>
+            )}
+          </div>
 
-      <InspectorPanel
-        liveNoteRef={liveNoteRef}
-        liveCentsRef={liveCentsRef}
-        pitchPlayheadRef={pitchPlayheadRef}
-        contourMetaRef={contourMetaRef}
-        grReadoutRef={grReadoutRef}
-        grBarRef={grBarRef}
-        onScrubFrame={handleScrubFrame}
-      />
+          {!isMobileLandscape && (
+            <MobileTransportDock
+              activeTab={mobileTab}
+              onSelectTab={setMobileTab}
+              masterMeterLRef={masterMeterLRef}
+              masterMeterRRef={masterMeterRRef}
+            />
+          )}
+
+          <MobileProjectSheet
+            isOpen={isProjectSheetOpen}
+            onClose={() => setIsProjectSheetOpen(false)}
+          />
+        </>
+      ) : (
+        <>
+          <TopBar timecodeRef={timecodeRef} micMeterElsRef={micMeterElsRef} />
+
+          <StatusBanner />
+
+          <Timeline
+            playheadRef={playheadRef}
+            playheadCapRef={playheadCapRef}
+            trackMeterElsRef={trackMeterElsRef}
+            masterMeterLRef={masterMeterLRef}
+            masterMeterRRef={masterMeterRRef}
+            liveRecClipRef={liveRecClipRef}
+            liveRecCanvasRef={liveRecCanvasRef}
+            onScrubFrame={handleScrubFrame}
+          />
+
+          <InspectorPanel
+            liveNoteRef={liveNoteRef}
+            liveCentsRef={liveCentsRef}
+            pitchPlayheadRef={pitchPlayheadRef}
+            contourMetaRef={contourMetaRef}
+            grReadoutRef={grReadoutRef}
+            grBarRef={grBarRef}
+            onScrubFrame={handleScrubFrame}
+          />
+        </>
+      )}
 
       <ExportModal />
 

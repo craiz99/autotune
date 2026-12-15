@@ -39,6 +39,17 @@ export function detectBluetoothHfp(
   return lowSampleRate || bluetoothName || highLatency
 }
 
+export function detectIsIOSDevice(
+  userAgent: string,
+  platform: string,
+  maxTouchPoints: number,
+): boolean {
+  return (
+    /iPhone|iPad|iPod/i.test(userAgent) ||
+    (platform === 'MacIntel' && maxTouchPoints > 1)
+  )
+}
+
 function loadPersistedConfig(): AudioInputConfig {
   const fallback: AudioInputConfig = {
     deviceId: '',
@@ -125,13 +136,16 @@ export class MicInputManager {
   private onStreamReplacedCallback: ((stream: MediaStream | null) => void) | null = null
 
   private diagnostics: MicDiagnosticsState
-  private readonly isIPadOS: boolean
+  private readonly isIOS: boolean
 
   constructor() {
-    this.isIPadOS =
+    this.isIOS =
       typeof navigator !== 'undefined' &&
-      (/iPad/i.test(navigator.userAgent ?? '') ||
-        (navigator.platform === 'MacIntel' && (navigator.maxTouchPoints ?? 0) > 1))
+      detectIsIOSDevice(
+        navigator.userAgent ?? '',
+        navigator.platform ?? '',
+        navigator.maxTouchPoints ?? 0,
+      )
     const isMacOS =
       typeof window !== 'undefined' && Boolean(window.intonApi && window.intonApi.platform === 'darwin')
     const isDev = typeof window !== 'undefined' && Boolean(window.intonApi?.isDev)
@@ -466,7 +480,7 @@ export class MicInputManager {
     if (typeof window !== 'undefined' && window.isSecureContext === false) {
       this.updateDiagnostics({
         errorMessage:
-          'Microphone recording requires HTTPS (or localhost). Open Inton over HTTPS on iPad — see docs/IPAD.md.',
+          'Microphone recording requires HTTPS (or localhost). Open Inton over HTTPS in your browser.',
       })
       return null
     }
@@ -559,9 +573,11 @@ export class MicInputManager {
       } else if (errName === 'NotAllowedError' || errName === 'SecurityError') {
         this.updateDiagnostics({
           permissionStatus: 'denied',
-          errorMessage: this.isIPadOS
-            ? 'Microphone access was denied. Enable Microphone in iPad Settings → Safari → Microphone.'
-            : 'Microphone access blocked by the operating system. Enable Inton in Privacy & Security → Microphone.',
+          errorMessage: this.isIOS
+            ? 'Microphone access was denied. Enable Microphone in iOS Settings → Safari → Microphone (or tap aA in the address bar).'
+            : this.diagnostics.isMacOS
+              ? 'Microphone access blocked by macOS. Enable Inton in Privacy & Security → Microphone.'
+              : 'Microphone access was denied. Allow microphone permission for this site in your browser settings.',
         })
         return null
       } else {

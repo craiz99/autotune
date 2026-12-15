@@ -1,58 +1,67 @@
-# Installing & Running Inton on iPad
+# Running Inton on iPhone, iPad & Any Browser (Zero-Install Web App)
 
-Inton's entire audio engine — FFT-YIN pitch tracking, bilateral vocal contour, TD-PSOLA pitch shifting (`±15 st`), L/R Compare monitoring, Tone Strip, `.inton` project archive codec, and 16/24-bit WAV export — is 100% pure TypeScript + Web Audio with zero native C++ dependencies. That means it runs directly on iPadOS.
+Inton's entire audio engine — FFT-YIN pitch tracking, bilateral vocal contour, TD-PSOLA pitch shifting (`±15 st`), L/R Compare monitoring, Tone Strip, `.inton` project archive codec, and 16/24-bit WAV export — is 100% pure TypeScript + Web Audio with zero native C++ dependencies or backend servers.
 
-You have two ways to install Inton on your iPad:
+You can use Inton on **iPhone, iPad, or any desktop browser** in three ways (while keeping the macOS Electron app untouched):
 
-1. **Safari PWA ("Add to Home Screen")** — fastest, free, **no Xcode or Apple Developer account required**.
-2. **Native iPadOS App (Capacitor + Xcode)** — installs an `.ipa` directly over USB for offline native use or TestFlight.
+1. **Zero-Install Web App (Instant Browser Mode)** — open an HTTPS URL directly in iPhone/iPad Safari or Chrome with **no installation required**. Sessions auto-save locally in IndexedDB so tab reloads don't lose takes, and an offline Service Worker caches the app after first load.
+2. **Optional Home Screen PWA ("Add to Home Screen")** — hides Safari chrome and respects iOS safe areas in both portrait and landscape.
+3. **Native iOS / iPadOS App (Capacitor + Xcode)** — installs an `.ipa` directly over USB for TestFlight or offline disk launch.
 
 ---
 
-## Option 1: Install via iPad Safari ("Add to Home Screen") — Recommended
+## Option 1: Zero-Install Web App over HTTPS — Recommended
 
-> **Important (iPadOS Microphone Requirement):** Apple Safari only enables `getUserMedia` (microphone recording) and `AudioWorklet` on **HTTPS** origins (or `localhost`). Opening a plain `http://192.168.x.x:4173` LAN URL will play back audio and the Demo session, but Safari blocks microphone access until served over HTTPS.
+> **Important (iOS Safari Microphone Requirement):** Apple Safari only enables `getUserMedia` (microphone recording) and `AudioWorklet` on **HTTPS** origins (or `localhost`). Opening a plain `http://192.168.x.x:4173` LAN URL will play back audio and the Demo session, but Safari blocks microphone access until served over HTTPS.
 
-### Step 1: Build the standalone iPad bundle on your Mac
+### Automatic HTTPS via GitHub Pages (Included Workflow)
+This repository includes `.github/workflows/deploy-web.yml`:
+1. In your GitHub repository, open **Settings → Pages** and set **Source** to **GitHub Actions**.
+2. Push to `main` (or trigger **Deploy Inton Web App** manually in the **Actions** tab).
+3. Open the published `https://<user>.github.io/<repo>/` URL directly in **iPhone Safari**, **iPad Safari**, or any desktop browser — microphone capture, IndexedDB session recovery, and offline caching work immediately with zero install.
+
+### Or Build & Host `dist-web/` Locally / Anywhere
 
 ```bash
 npm install
 npm run build:web
 ```
 
-This creates a self-contained static bundle in `dist-web/` (including `index.html`, `manifest.webmanifest`, opaque full-bleed `apple-touch-icon.png`, `worklets/recorderWorklet.js`, and the compiled pitch worker).
-
-### Step 2: Host `dist-web/` over HTTPS (pick any free method)
+This creates and verifies a self-contained static bundle in `dist-web/` (including `index.html`, `manifest.webmanifest`, `sw.js`, opaque full-bleed `apple-touch-icon.png`, `worklets/recorderWorklet.js`, and the compiled pitch worker).
 
 #### Method A — Instant Local HTTPS via Tailscale Serve (Best for Private Studio Use)
-If both your Mac and iPad run [Tailscale](https://tailscale.com/):
+If both your Mac and iPhone/iPad run [Tailscale](https://tailscale.com/):
 ```bash
 # Terminal 1: start the static preview server on your Mac
-npm run preview:ipad
+npm run preview:web
 
 # Terminal 2: expose it over automatic HTTPS to your private Tailscale network
 tailscale serve https / http://127.0.0.1:4173
 ```
-Tailscale prints a private `https://<your-mac>.<tailnet>.ts.net/` URL reachable only by your devices, with a trusted HTTPS certificate so iPad microphone capture works immediately.
+Tailscale prints a private `https://<your-mac>.<tailnet>.ts.net/` URL reachable only by your devices, with a trusted HTTPS certificate so iPhone/iPad microphone capture works immediately.
 
-#### Method B — Static HTTPS Hosting (GitHub Pages, Cloudflare Pages, or Vercel)
+#### Method B — Static HTTPS Hosting (Cloudflare Pages or Vercel)
 Upload or deploy the `dist-web/` folder to any static HTTPS host:
 - **Cloudflare Pages**: Drag & drop `dist-web/` in the Cloudflare Pages dashboard (or run `npx wrangler pages deploy dist-web --project-name inton`).
 - **Vercel**: Run `npx vercel dist-web --prod`.
-- **GitHub Pages**: Publish `dist-web/` to `gh-pages` — Inton resolves `worklets/recorderWorklet.js` and manifest assets relative to `./`, so subpath URLs like `https://<user>.github.io/<repo>/` work out of the box.
 
 #### Method C — Quick LAN Preview (Playback / Demo Only, No Mic)
 To preview the UI and Demo session quickly on local Wi-Fi without HTTPS:
 ```bash
-npm run preview:ipad
+npm run preview:web
 ```
-Then open `http://<your-mac-lan-ip>:4173` in iPad Safari.
+Then open `http://<your-mac-lan-ip>:4173` in iPhone or iPad Safari.
 
-### Step 3: Add Inton to your iPad Home Screen
-1. Open your HTTPS URL in **Safari** on iPad (landscape orientation recommended).
+### Optional: Add Inton to Your iPhone / iPad Home Screen
+1. Open your HTTPS URL in **Safari** (works seamlessly in both **Portrait** and **Landscape** on iPhone).
 2. Tap the **Share** button (square with upward arrow in the Safari toolbar).
 3. Tap **Add to Home Screen** → **Add**.
-4. Launch **Inton** from the Home Screen icon — it opens full-screen without Safari chrome and respects iPadOS safe areas.
+4. Launch **Inton** from the Home Screen icon — it opens full-screen without Safari chrome and respects iOS safe areas.
+
+### iPhone Layout Highlights
+- **Portrait (`< 960 px`)**: Slim top bar (`INTON•`, live timecode, `KEY · BPM` chip, `MIC` sheet, `⋯` Project & Session sheet), full-stage center workspace (`01 TRACKS`, `02 PITCH`, `03 TONE`), and a thumb-zone bottom Transport Dock (`Undo/Redo`, `RTZ`, `Play/Pause`, Swiss Red `Record`, `OUT L/R` meter).
+- **Landscape (`height ≤ 500 px`)**: Transport and workspace tabs fold inline into the 42 px top bar, maximizing vertical and horizontal space for multi-track waveforms and the note-dragging Pitch Editor.
+- **Browser Auto-Save & iOS Share Sheet**: Web mode automatically persists your active session in IndexedDB (tap **`⋯` → `NEW / CLEAR`** to start fresh) and uses the native iOS Share Sheet (with automatic download fallback) when saving `.inton` archives or exporting Stereo WAVs.
 
 ---
 

@@ -352,3 +352,36 @@ input:focus-visible,
   border-width: 0;
 }
 
+/* Mobile & iOS touch ergonomics */
+button,
+[role="tab"],
+[role="switch"],
+.sw-btn,
+.sw-segmented__item {
+  touch-action: manipulation;
+  -webkit-touch-callout: none;
+}
+
+/* Architectural Swiss bottom sheet (zero drop shadows, crisp hairline border) */
+.sw-sheet-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  background-color: var(--bg-scrim);
+}
+
+.sw-sheet {
+  width: 100%;
+  max-height: 86dvh;
+  overflow-y: auto;
+  background-color: var(--bg-surface);
+  border-top: 1px solid var(--border-strong);
+  border-top-left-radius: 8px;
+  border-top-right-radius: 8px;
+  padding-bottom: max(14px, env(safe-area-inset-bottom, 0px));
+}
+
+

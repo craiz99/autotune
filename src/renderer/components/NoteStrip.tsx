@@ -5,19 +5,21 @@ import type { NoteClass } from '../../shared/types'
 export interface NoteStripProps {
   noteMask: boolean[]
   disabled?: boolean
+  compactGrid?: boolean
   onToggleNote: (noteClass: NoteClass) => void
 }
 
 export const NoteStrip: React.FC<NoteStripProps> = ({
   noteMask,
   disabled = false,
+  compactGrid = false,
   onToggleNote,
 }) => {
   return (
     <div
       role="group"
       aria-label="Allowed pitch classes"
-      className="grid grid-cols-12 gap-1 flex-1 min-w-0"
+      className={`grid gap-1 flex-1 min-w-0 ${compactGrid ? 'grid-cols-6' : 'grid-cols-12'}`}
     >
       {NOTE_NAMES.map((name, idx) => {
         const active = Boolean(noteMask[idx])
@@ -33,12 +35,12 @@ export const NoteStrip: React.FC<NoteStripProps> = ({
               e.currentTarget.blur()
               onToggleNote(noteClass)
             }}
-            className="h-6 rounded-[2px] border text-center transition-colors"
+            className={`${compactGrid ? 'h-7' : 'h-6'} rounded-[2px] border text-center transition-colors`}
             style={{
               backgroundColor: active ? 'var(--ink-primary)' : 'var(--bg-subtle)',
               borderColor: active ? 'var(--ink-primary)' : 'var(--border-hairline)',
               color: active ? 'var(--bg-surface)' : 'var(--ink-muted)',
-              fontSize: '9.5px',
+              fontSize: compactGrid ? '10px' : '9.5px',
               fontWeight: 700,
               letterSpacing: '0.02em',
               cursor: disabled ? 'not-allowed' : 'pointer',
