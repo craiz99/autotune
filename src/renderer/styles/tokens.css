@@ -53,3 +53,17 @@
   --ruler-height: 30px;
   --inspector-height: 272px;
 }
+
+[data-viewport-mode="mobile-portrait"] {
+  --topbar-height: 44px;
+  --track-header-width: 108px;
+  --track-row-height: 76px;
+  --ruler-height: 28px;
+}
+
+[data-viewport-mode="mobile-landscape"] {
+  --topbar-height: 42px;
+  --track-header-width: 120px;
+  --track-row-height: 68px;
+  --ruler-height: 26px;
+}

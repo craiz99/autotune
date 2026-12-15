@@ -36,11 +36,16 @@ import {
 } from '../store/dawStore'
 import { AudioBufferPool } from './audioBufferPool'
 import { MetronomeScheduler } from './metronome'
-import { MicInputManager } from './micInputManager'
+import { detectIsIOSDevice, MicInputManager } from './micInputManager'
 import { exportProjectToWav } from './offlineExport'
 import type { PitchWorkerRequest, PitchWorkerResponse } from './pitchWorker'
 import { buildMasterGraph, buildTrackStripGraph } from './trackStrip'
 import type { MasterGraph, TrackStripGraph } from './trackStrip'
+import {
+  defaultWebSessionStore,
+  type WebAutosaveStatus,
+  type WebSessionStorageAdapter,
+} from './webSessionStore'
 
 export interface AudioTelemetry {
   playheadSec: number
@@ -240,6 +245,197 @@ export class AudioEngine {
   private openOperationInFlight = false
   private handledExternalRequestIds = new Set<string>()
 
+  // Zero-install Web App IndexedDB session persistence (strictly disabled in Electron desktop)
+  private webSessionStore: WebSessionStorageAdapter = defaultWebSessionStore
+  private webAutosaveStatus: WebAutosaveStatus = 'idle'
+  private webAutosaveListeners = new Set<(status: WebAutosaveStatus) => void>()
+  private webAutosaveTimer: ReturnType<typeof setTimeout> | null = null
+  private webAutosaveGen = 0
+  private webSessionRestoring = false
+  private webUserHasMutated = false
+  private webRestoredOnce = false
+  private boundVisibilityChange: (() => void) | null = null
+
+  private isWebOnlyMode(): boolean {
+    return typeof window !== 'undefined' && !window.intonApi
+  }
+
+  getWebAutosaveStatus(): WebAutosaveStatus {
+    return this.webAutosaveStatus
+  }
+
+  subscribeWebAutosaveStatus(cb: (status: WebAutosaveStatus) => void): () => void {
+    this.webAutosaveListeners.add(cb)
+    cb(this.webAutosaveStatus)
+    return () => {
+      this.webAutosaveListeners.delete(cb)
+    }
+  }
+
+  private setWebAutosaveStatus(status: WebAutosaveStatus): void {
+    if (this.webAutosaveStatus === status) return
+    this.webAutosaveStatus = status
+    for (const cb of this.webAutosaveListeners) {
+      try {
+        cb(status)
+      } catch {
+        // Isolate subscriber errors
+      }
+    }
+  }
+
+  private scheduleWebSessionAutosave(): void {
+    if (!this.isWebOnlyMode() || this.webSessionRestoring) return
+    if (this.webAutosaveTimer !== null) {
+      clearTimeout(this.webAutosaveTimer)
+    }
+    this.webAutosaveTimer = setTimeout(() => {
+      this.webAutosaveTimer = null
+      void this.flushWebSessionAutosave()
+    }, 900)
+  }
+
+  private async flushWebSessionAutosave(): Promise<void> {
+    if (!this.initialized || !this.isWebOnlyMode() || this.webSessionRestoring) return
+    const state = useDawStore.getState()
+    if (state.isRecording || state.isCountingIn || this.telemetry.isScrubbing) {
+      this.scheduleWebSessionAutosave()
+      return
+    }
+
+    const gen = ++this.webAutosaveGen
+    const projectSnapshot = state.project
+    this.setWebAutosaveStatus('saving')
+    try {
+      await this.webSessionStore.save(projectSnapshot, (assetId) =>
+        this.bufferPool.getDryBuffer(assetId),
+      )
+      if (gen === this.webAutosaveGen && this.initialized) {
+        this.setWebAutosaveStatus('saved')
+      }
+    } catch (err) {
+      if (gen === this.webAutosaveGen && this.initialized) {
+        this.setWebAutosaveStatus('error')
+        const isQuota =
+          err instanceof DOMException &&
+          (err.name === 'QuotaExceededError' || err.name === 'NS_ERROR_DOM_QUOTA_REACHED')
+        if (isQuota) {
+          useDawStore.getState().setActiveBanner({
+            type: 'warning',
+            message: 'Browser storage is full — save a .inton archive to back up your session.',
+          })
+        }
+      }
+    }
+  }
+
+  private async restoreWebSession(): Promise<boolean> {
+    if (!this.isWebOnlyMode() || this.webRestoredOnce) return false
+    this.webRestoredOnce = true
+    try {
+      const saved = await this.webSessionStore.load()
+      if (!saved) return false
+      const preState = useDawStore.getState()
+      if (
+        !this.initialized ||
+        this.webUserHasMutated ||
+        this.openOperationInFlight ||
+        preState.isRecording ||
+        preState.isCountingIn ||
+        preState.isExportModalOpen
+      ) {
+        return false
+      }
+
+      const ctx = await this.ensureAudioContextCreated()
+      const loadedBuffers = new Map<string, AudioBuffer>()
+      for (const [assetId, stored] of saved.assets.entries()) {
+        const numFrames = stored.channels[0]?.length ?? 0
+        if (numFrames <= 0) continue
+        const buf = ctx.createBuffer(stored.channels.length, numFrames, stored.sampleRate)
+        for (let ch = 0; ch < stored.channels.length; ch++) {
+          buf.getChannelData(ch).set(stored.channels[ch])
+        }
+        loadedBuffers.set(assetId, buf)
+      }
+
+      // Re-check user mutation after async context/buffer prep
+      const postState = useDawStore.getState()
+      if (
+        !this.initialized ||
+        this.webUserHasMutated ||
+        this.openOperationInFlight ||
+        postState.isRecording ||
+        postState.isCountingIn
+      ) {
+        return false
+      }
+
+      this.webSessionRestoring = true
+      try {
+        const assetIds = Array.from(loadedBuffers.keys())
+        const loaded = useDawStore.getState().loadProject(saved.project, assetIds)
+        if (!loaded) return false
+        this.resetPitchRenderState()
+        this.bufferPool.clearAll()
+        for (const [assetId, buf] of loadedBuffers.entries()) {
+          this.bufferPool.setDryBuffer(assetId, buf)
+        }
+        this.telemetry.playheadSec = 0
+        this.syncTracksWithStore()
+        this.schedulePitchRendersForProject(true)
+        this.setWebAutosaveStatus('saved')
+
+        const hasAudioOrLayers =
+          assetIds.length > 0 ||
+          saved.project.tracks.length > 1 ||
+          saved.project.tracks.some((t) => t.clips.length > 0)
+        if (hasAudioOrLayers) {
+          useDawStore.getState().setActiveBanner({
+            type: 'info',
+            message: 'Restored previous browser session.',
+          })
+        }
+        return true
+      } finally {
+        this.webSessionRestoring = false
+      }
+    } catch {
+      return false
+    }
+  }
+
+  async newProjectAndClearWebSession(): Promise<void> {
+    this.init()
+    const state = useDawStore.getState()
+    if (state.isRecording || state.isCountingIn || state.isExportModalOpen) return
+
+    this.webUserHasMutated = true
+    this.webAutosaveGen++
+    if (this.webAutosaveTimer !== null) {
+      clearTimeout(this.webAutosaveTimer)
+      this.webAutosaveTimer = null
+    }
+
+    this.stop()
+    this.resetPitchRenderState()
+    this.webSessionRestoring = true
+    try {
+      state.newProject()
+      this.bufferPool.clearAll()
+      this.syncTracksWithStore()
+    } finally {
+      this.webSessionRestoring = false
+    }
+
+    if (window.intonApi?.resetActiveProject) {
+      await window.intonApi.resetActiveProject().catch(() => undefined)
+    } else {
+      await this.webSessionStore.clear().catch(() => undefined)
+      this.setWebAutosaveStatus('idle')
+    }
+  }
+
   init(): void {
     if (this.initialized) return
     this.initialized = true
@@ -302,6 +498,10 @@ export class AudioEngine {
         this.reconcilePlayingClipsWithStore(prevState.project, state.project)
         this.syncMetronomeWithStore()
         this.schedulePitchRendersForProject()
+        if (!this.webSessionRestoring) {
+          this.webUserHasMutated = true
+          this.scheduleWebSessionAutosave()
+        }
       }
 
       if (state.lrCompareTrackId !== prevState.lrCompareTrackId) {
@@ -328,11 +528,32 @@ export class AudioEngine {
       })
     }
 
+    if (this.isWebOnlyMode() && typeof document !== 'undefined') {
+      this.boundVisibilityChange = () => {
+        if (document.visibilityState === 'hidden' && this.webAutosaveTimer !== null) {
+          clearTimeout(this.webAutosaveTimer)
+          this.webAutosaveTimer = null
+          void this.flushWebSessionAutosave()
+        }
+      }
+      document.addEventListener('visibilitychange', this.boundVisibilityChange)
+      void this.restoreWebSession()
+    }
+
     void this.micManager.refreshDevices()
   }
 
   dispose(): void {
     this.transportGen++
+    this.webAutosaveGen++
+    if (this.webAutosaveTimer !== null) {
+      clearTimeout(this.webAutosaveTimer)
+      this.webAutosaveTimer = null
+    }
+    if (this.boundVisibilityChange && typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', this.boundVisibilityChange)
+      this.boundVisibilityChange = null
+    }
     this.contextInitPromise = null
     this.telemetry.isScrubbing = false
     this.scrubWasPlaying = false
@@ -372,8 +593,12 @@ export class AudioEngine {
 
     this.bufferPool.clearAll()
     this.pitchUpdateSubscribers.clear()
+    this.webAutosaveListeners.clear()
     this.openOperationInFlight = false
     this.handledExternalRequestIds.clear()
+    this.webSessionRestoring = false
+    this.webUserHasMutated = false
+    this.webRestoredOnce = false
     this.initialized = false
   }
 
@@ -2800,8 +3025,48 @@ export class AudioEngine {
     document.body.appendChild(a)
     a.click()
     document.body.removeChild(a)
-    // Defer revoke by 10s so iPadOS Safari / WebKit finishes reading the Blob before invalidation
+    // Defer revoke by 10s so iOS / iPadOS Safari finishes reading the Blob before invalidation
     setTimeout(() => URL.revokeObjectURL(url), 10_000)
+  }
+
+  private async deliverBrowserFile(
+    bytes: Uint8Array,
+    filename: string,
+    mimeType: string,
+  ): Promise<'shared' | 'downloaded' | 'canceled'> {
+    const isIOS =
+      typeof navigator !== 'undefined' &&
+      detectIsIOSDevice(
+        navigator.userAgent ?? '',
+        navigator.platform ?? '',
+        navigator.maxTouchPoints ?? 0,
+      )
+
+    if (
+      isIOS &&
+      typeof navigator !== 'undefined' &&
+      typeof navigator.share === 'function' &&
+      typeof File !== 'undefined'
+    ) {
+      try {
+        const copy = new Uint8Array(bytes.byteLength)
+        copy.set(bytes)
+        const file = new File([copy.buffer], filename, { type: mimeType })
+        const shareData: ShareData = { files: [file], title: filename }
+        if (typeof navigator.canShare !== 'function' || navigator.canShare(shareData)) {
+          await navigator.share(shareData)
+          return 'shared'
+        }
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          return 'canceled'
+        }
+        // Gesture activation may have expired during async render; fall back to direct download
+      }
+    }
+
+    this.triggerBrowserDownload(bytes, filename, mimeType)
+    return 'downloaded'
   }
 
   private async saveProjectInBrowser(): Promise<void> {
@@ -2828,7 +3093,8 @@ export class AudioEngine {
       const baseName =
         savedProjectRef.name.replace(/[/\\:*?"<>|]/g, '_').trim() || 'Untitled Session'
       const filename = baseName.toLowerCase().endsWith('.inton') ? baseName : `${baseName}.inton`
-      this.triggerBrowserDownload(zipBytes, filename, 'application/octet-stream')
+      const outcome = await this.deliverBrowserFile(zipBytes, filename, 'application/octet-stream')
+      if (outcome === 'canceled') return
 
       const currentState = useDawStore.getState()
       if (currentState.project === savedProjectRef) {
@@ -3360,10 +3626,14 @@ export class AudioEngine {
         const filename = options.filename.endsWith('.wav')
           ? options.filename
           : `${options.filename}.wav`
-        this.triggerBrowserDownload(wavBytes, filename, 'audio/wav')
+        const outcome = await this.deliverBrowserFile(wavBytes, filename, 'audio/wav')
+        if (outcome === 'canceled') return
         useDawStore.getState().setActiveBanner({
           type: 'info',
-          message: `Exported stereo WAV: ${filename}`,
+          message:
+            outcome === 'shared'
+              ? `Shared stereo WAV: ${filename}`
+              : `Exported stereo WAV: ${filename}`,
         })
       }
     } catch (err) {

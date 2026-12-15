@@ -1926,9 +1926,10 @@ export const PitchContourCanvas: React.FC<PitchContourCanvasProps> = React.memo(
               backgroundColor: 'var(--bg-canvas)',
             }}
           >
-            <div className="flex items-center gap-2">
-              <div className="flex items-center gap-1">
+            <div className="flex items-center gap-2 shrink-0">
+              <div className="flex items-center gap-1 shrink-0">
                 <span
+                  className="whitespace-nowrap shrink-0"
                   style={{
                     fontSize: '8px',
                     fontWeight: 700,
@@ -1982,11 +1983,13 @@ export const PitchContourCanvas: React.FC<PitchContourCanvasProps> = React.memo(
 
               <div
                 aria-hidden="true"
+                className="shrink-0"
                 style={{ width: 1, height: 12, backgroundColor: 'var(--border-hairline)' }}
               />
 
-              <div className="flex items-center gap-1">
+              <div className="flex items-center gap-1 shrink-0">
                 <span
+                  className="whitespace-nowrap shrink-0"
                   style={{
                     fontSize: '8px',
                     fontWeight: 700,
@@ -2046,7 +2049,7 @@ export const PitchContourCanvas: React.FC<PitchContourCanvasProps> = React.memo(
                   e.currentTarget.blur()
                   handleResetZoom()
                 }}
-                className="sw-btn sw-btn--compact"
+                className="sw-btn sw-btn--compact shrink-0"
                 style={{ height: 18, padding: '0 6px', fontSize: '8.5px' }}
               >
                 FIT
@@ -2070,7 +2073,7 @@ export const PitchContourCanvas: React.FC<PitchContourCanvasProps> = React.memo(
                 </span>
               )}
               <span
-                className="truncate"
+                className="hidden sm:inline truncate"
                 style={{
                   fontSize: '8px',
                   fontWeight: 600,

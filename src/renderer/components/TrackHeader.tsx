@@ -7,6 +7,7 @@ export interface TrackHeaderProps {
   track: Track
   index: number
   isSelected: boolean
+  isMobile?: boolean
   trackMeterElsRef: React.MutableRefObject<Map<string, HTMLDivElement>>
 }
 
@@ -20,6 +21,7 @@ export const TrackHeader: React.FC<TrackHeaderProps> = ({
   track,
   index,
   isSelected,
+  isMobile = false,
   trackMeterElsRef,
 }) => {
   const isRecording = useDawStore((s) => s.isRecording)
@@ -67,7 +69,7 @@ export const TrackHeader: React.FC<TrackHeaderProps> = ({
     <div
       data-testid={`track-header-${index}`}
       onClick={() => selectTrack(track.id)}
-      className="relative flex items-stretch justify-between px-3 py-2 border-b transition-colors"
+      className={`relative flex items-stretch justify-between border-b transition-colors ${isMobile ? 'px-2 py-1.5' : 'px-3 py-2'}`}
       style={{
         height: 'var(--track-row-height)',
         backgroundColor: isSelected ? 'var(--bg-surface)' : 'var(--bg-canvas)',
@@ -77,9 +79,9 @@ export const TrackHeader: React.FC<TrackHeaderProps> = ({
       }}
     >
       {/* Left: Track Name + Controls */}
-      <div className="flex flex-col justify-between min-w-0 flex-1 pr-2.5">
-        {/* Top Row: Name + Armed Dot + Delete */}
-        <div className="flex items-center justify-between gap-1.5 min-w-0">
+      <div className={`flex flex-col justify-between min-w-0 flex-1 ${isMobile ? 'pr-1.5' : 'pr-2.5'}`}>
+        {/* Top Row: Name + Armed Dot (+ Delete on desktop) */}
+        <div className="flex items-center justify-between gap-1 min-w-0">
           {isEditingName ? (
             <input
               type="text"
@@ -97,7 +99,7 @@ export const TrackHeader: React.FC<TrackHeaderProps> = ({
               onClick={(e) => e.stopPropagation()}
               className="w-full px-1 py-0.5 rounded-[2px] border"
               style={{
-                fontSize: '11px',
+                fontSize: isMobile ? '10px' : '11px',
                 fontWeight: 700,
                 letterSpacing: '0.05em',
                 borderColor: 'var(--ink-primary)',
@@ -114,9 +116,9 @@ export const TrackHeader: React.FC<TrackHeaderProps> = ({
               }}
               className="truncate"
               style={{
-                fontSize: '11px',
+                fontSize: isMobile ? '10px' : '11px',
                 fontWeight: 700,
-                letterSpacing: '0.05em',
+                letterSpacing: '0.04em',
                 color: 'var(--ink-primary)',
               }}
             >
@@ -124,48 +126,50 @@ export const TrackHeader: React.FC<TrackHeaderProps> = ({
             </span>
           )}
 
-          <div className="flex items-center gap-1.5 shrink-0">
+          <div className="flex items-center gap-1 shrink-0">
             {track.recordArmed && (
               <span
                 title="Record armed"
                 aria-label="Record armed"
                 className="inline-block rounded-full"
                 style={{
-                  width: 7,
-                  height: 7,
+                  width: 6.5,
+                  height: 6.5,
                   backgroundColor: 'var(--accent-red)',
                 }}
               />
             )}
 
-            <button
-              type="button"
-              disabled={isBusyRecording}
-              title="Delete track"
-              aria-label={`Delete track ${track.name}`}
-              data-testid={`track-delete-${index}`}
-              onClick={(e) => {
-                e.stopPropagation()
-                e.currentTarget.blur()
-                if (isBusyRecording) return
-                deleteTrack(track.id)
-              }}
-              className="flex items-center justify-center rounded-[2px] border-0 bg-transparent cursor-pointer opacity-40 hover:opacity-100 disabled:opacity-25 disabled:cursor-not-allowed"
-              style={{
-                width: 16,
-                height: 16,
-                fontSize: '13px',
-                lineHeight: 1,
-                color: 'var(--ink-secondary)',
-              }}
-            >
-              ×
-            </button>
+            {!isMobile && (
+              <button
+                type="button"
+                disabled={isBusyRecording}
+                title="Delete track"
+                aria-label={`Delete track ${track.name}`}
+                data-testid={`track-delete-${index}`}
+                onClick={(e) => {
+                  e.stopPropagation()
+                  e.currentTarget.blur()
+                  if (isBusyRecording) return
+                  deleteTrack(track.id)
+                }}
+                className="flex items-center justify-center rounded-[2px] border-0 bg-transparent cursor-pointer opacity-40 hover:opacity-100 disabled:opacity-25 disabled:cursor-not-allowed"
+                style={{
+                  width: 16,
+                  height: 16,
+                  fontSize: '13px',
+                  lineHeight: 1,
+                  color: 'var(--ink-secondary)',
+                }}
+              >
+                ×
+              </button>
+            )}
           </div>
         </div>
 
-        {/* Bottom Row: M / S / R + Volume Slider + Pan Dial */}
-        <div className="flex items-center gap-2">
+        {/* Bottom Row: M / S / R (+ Volume Slider + Pan Dial on desktop) */}
+        <div className={`flex items-center ${isMobile ? 'gap-1' : 'gap-2'}`}>
           <div className="flex items-center gap-1 shrink-0" onClick={(e) => e.stopPropagation()}>
             <button
               type="button"
@@ -177,7 +181,7 @@ export const TrackHeader: React.FC<TrackHeaderProps> = ({
                 toggleTrackMute(track.id)
               }}
               className={`sw-btn ${track.muted ? 'sw-btn--active' : ''}`}
-              style={{ width: 22, height: 22, padding: 0, fontSize: '9.5px' }}
+              style={{ width: isMobile ? 24 : 22, height: isMobile ? 24 : 22, padding: 0, fontSize: '9.5px' }}
             >
               M
             </button>
@@ -192,7 +196,7 @@ export const TrackHeader: React.FC<TrackHeaderProps> = ({
                 toggleTrackSolo(track.id)
               }}
               className={`sw-btn ${track.solo ? 'sw-btn--active' : ''}`}
-              style={{ width: 22, height: 22, padding: 0, fontSize: '9.5px' }}
+              style={{ width: isMobile ? 24 : 22, height: isMobile ? 24 : 22, padding: 0, fontSize: '9.5px' }}
             >
               S
             </button>
@@ -209,67 +213,71 @@ export const TrackHeader: React.FC<TrackHeaderProps> = ({
                 setTrackRecordArmed(track.id, !track.recordArmed)
               }}
               className={`sw-btn ${track.recordArmed ? 'sw-btn--danger-active' : ''}`}
-              style={{ width: 22, height: 22, padding: 0, fontSize: '9.5px' }}
+              style={{ width: isMobile ? 24 : 22, height: isMobile ? 24 : 22, padding: 0, fontSize: '9.5px' }}
             >
               R
             </button>
           </div>
 
-          {/* Horizontal Swiss Volume Fader */}
-          <div
-            className="flex-1 flex items-center min-w-0"
-            onClick={(e) => e.stopPropagation()}
-            onDoubleClick={(e) => {
-              e.stopPropagation()
-              beginTransaction()
-              setTrackVolume(track.id, 1.0)
-              commitTransaction()
-            }}
-            title={`Volume: ${Math.round(track.volume * 100)}% (Double-click for 0 dB)`}
-          >
-            <input
-              type="range"
-              aria-label={`Volume for ${track.name}`}
-              data-testid={`track-volume-${index}`}
-              min={0}
-              max={1.5}
-              step={0.01}
-              value={track.volume}
-              onPointerDown={() => {
-                if (!isVolumeDraggingRef.current) {
-                  isVolumeDraggingRef.current = true
+          {!isMobile && (
+            <>
+              {/* Horizontal Swiss Volume Fader */}
+              <div
+                className="flex-1 flex items-center min-w-0"
+                onClick={(e) => e.stopPropagation()}
+                onDoubleClick={(e) => {
+                  e.stopPropagation()
                   beginTransaction()
-                }
-              }}
-              onPointerUp={endVolumeDrag}
-              onPointerCancel={endVolumeDrag}
-              onLostPointerCapture={endVolumeDrag}
-              onChange={(e) => setTrackVolume(track.id, Number(e.target.value))}
-              className="sw-range w-full"
-            />
-          </div>
+                  setTrackVolume(track.id, 1.0)
+                  commitTransaction()
+                }}
+                title={`Volume: ${Math.round(track.volume * 100)}% (Double-click for 0 dB)`}
+              >
+                <input
+                  type="range"
+                  aria-label={`Volume for ${track.name}`}
+                  data-testid={`track-volume-${index}`}
+                  min={0}
+                  max={1.5}
+                  step={0.01}
+                  value={track.volume}
+                  onPointerDown={() => {
+                    if (!isVolumeDraggingRef.current) {
+                      isVolumeDraggingRef.current = true
+                      beginTransaction()
+                    }
+                  }}
+                  onPointerUp={endVolumeDrag}
+                  onPointerCancel={endVolumeDrag}
+                  onLostPointerCapture={endVolumeDrag}
+                  onChange={(e) => setTrackVolume(track.id, Number(e.target.value))}
+                  className="sw-range w-full"
+                />
+              </div>
 
-          {/* Compact Braun Pan Dial */}
-          <div className="shrink-0" onClick={(e) => e.stopPropagation()}>
-            <Dial
-              label="PAN"
-              ariaLabel={`Pan for ${track.name}`}
-              value={track.pan}
-              min={-1}
-              max={1}
-              step={0.02}
-              defaultValue={0}
-              bipolar
-              size={26}
-              hideLabel
-              hideValue
-              formatValue={formatPan}
-              onChange={(v) => setTrackPan(track.id, v)}
-              onDragStart={beginTransaction}
-              onDragEnd={commitTransaction}
-              testId={`track-pan-${index}`}
-            />
-          </div>
+              {/* Compact Braun Pan Dial */}
+              <div className="shrink-0" onClick={(e) => e.stopPropagation()}>
+                <Dial
+                  label="PAN"
+                  ariaLabel={`Pan for ${track.name}`}
+                  value={track.pan}
+                  min={-1}
+                  max={1}
+                  step={0.02}
+                  defaultValue={0}
+                  bipolar
+                  size={26}
+                  hideLabel
+                  hideValue
+                  formatValue={formatPan}
+                  onChange={(v) => setTrackPan(track.id, v)}
+                  onDragStart={beginTransaction}
+                  onDragEnd={commitTransaction}
+                  testId={`track-pan-${index}`}
+                />
+              </div>
+            </>
+          )}
         </div>
       </div>
 

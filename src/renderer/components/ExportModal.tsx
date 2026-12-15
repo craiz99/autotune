@@ -96,7 +96,7 @@ export const ExportModal: React.FC = () => {
       aria-modal="true"
       aria-labelledby="export-modal-title"
       data-testid="export-modal"
-      className="fixed inset-0 z-50 flex items-center justify-center"
+      className="fixed inset-0 z-50 flex items-center justify-center p-3"
       style={{ backgroundColor: 'var(--bg-scrim)' }}
       onMouseDown={(e) => {
         if (e.target === e.currentTarget && !isExporting) {
@@ -106,7 +106,7 @@ export const ExportModal: React.FC = () => {
     >
       <div
         ref={dialogRef}
-        className="w-full max-w-[440px] rounded-[4px] border p-5"
+        className="w-full max-w-[440px] max-h-[92dvh] overflow-y-auto rounded-[4px] border p-4 sm:p-5"
         style={{
           backgroundColor: 'var(--bg-surface)',
           borderColor: 'var(--border-strong)',
@@ -135,11 +135,12 @@ export const ExportModal: React.FC = () => {
         <div className="flex flex-col">
           {/* Filename */}
           <div
-            className="flex items-center justify-between gap-4 py-2.5 border-b"
+            className="flex items-center justify-between gap-3 py-2.5 border-b"
             style={{ borderColor: 'var(--bg-subtle)' }}
           >
             <label
               htmlFor="export-filename-input"
+              className="shrink-0"
               style={{
                 fontSize: '10px',
                 fontWeight: 600,
@@ -163,9 +164,8 @@ export const ExportModal: React.FC = () => {
                   void handleConfirm()
                 }
               }}
-              className="tabular text-right px-2 py-1 rounded-[2px] border"
+              className="tabular text-right px-2 py-1 rounded-[2px] border flex-1 min-w-0 max-w-[220px]"
               style={{
-                width: 220,
                 fontSize: '11px',
                 borderColor: 'var(--border-hairline)',
                 backgroundColor: 'var(--bg-canvas)',

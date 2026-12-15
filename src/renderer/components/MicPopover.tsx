@@ -6,6 +6,7 @@ import { useDawStore } from '../../store/dawStore'
 export interface MicPopoverProps {
   micMeterElsRef: React.MutableRefObject<Map<number, HTMLDivElement>>
   anchorRef: React.RefObject<HTMLButtonElement | null>
+  isMobile?: boolean
 }
 
 const CHANNEL_MODES: InputChannelMode[] = [
@@ -19,7 +20,11 @@ const CHANNEL_MODES: InputChannelMode[] = [
   'ch8',
 ]
 
-export const MicPopover: React.FC<MicPopoverProps> = ({ micMeterElsRef, anchorRef }) => {
+export const MicPopover: React.FC<MicPopoverProps> = ({
+  micMeterElsRef,
+  anchorRef,
+  isMobile = false,
+}) => {
   const isOpen = useDawStore((s) => s.isMicPopoverOpen)
   const setMicPopoverOpen = useDawStore((s) => s.setMicPopoverOpen)
   const latencyOffsetMs = useDawStore((s) => s.project.latencyOffsetMs)
@@ -83,7 +88,8 @@ export const MicPopover: React.FC<MicPopoverProps> = ({ micMeterElsRef, anchorRe
   if (!isOpen) return null
 
   const channelCount = Math.max(1, Math.min(8, diag.detectedChannels || 1))
-  const meterCount = Math.max(2, Math.min(8, channelCount))
+  const meterCount = Math.max(isMobile ? 1 : 2, Math.min(8, channelCount))
+  const hasElectronApi = typeof window !== 'undefined' && Boolean(window.intonApi)
 
   const handleRequestPermission = async () => {
     setIsRequesting(true)
@@ -155,22 +161,27 @@ export const MicPopover: React.FC<MicPopoverProps> = ({ micMeterElsRef, anchorRe
     }
   })()
 
-  return (
+  const panelBody = (
     <div
       ref={popoverRef}
       role="dialog"
       aria-label="Audio Input and Microphone Diagnostics"
       data-testid="mic-popover"
-      className="fixed z-40 rounded-[4px] border p-3.5"
-      style={{
-        top: 56,
-        right: 14,
-        width: 356,
-        maxHeight: 'calc(100vh - 72px)',
-        overflowY: 'auto',
-        backgroundColor: 'var(--bg-surface)',
-        borderColor: 'var(--border-strong)',
-      }}
+      className={isMobile ? 'sw-sheet p-4' : 'fixed z-40 rounded-[4px] border p-3.5'}
+      style={
+        isMobile
+          ? undefined
+          : {
+              top: 56,
+              right: 14,
+              width: 356,
+              maxWidth: 'calc(100vw - 24px)',
+              maxHeight: 'calc(100vh - 72px)',
+              overflowY: 'auto',
+              backgroundColor: 'var(--bg-surface)',
+              borderColor: 'var(--border-strong)',
+            }
+      }
     >
       {/* Header */}
       <div
@@ -203,7 +214,7 @@ export const MicPopover: React.FC<MicPopoverProps> = ({ micMeterElsRef, anchorRe
         </button>
       </div>
 
-      {/* macOS Permission Status Row */}
+      {/* Permission Status Row */}
       <div
         className="flex items-center justify-between gap-2 pb-2.5 mb-2.5 border-b"
         style={{ borderColor: 'var(--bg-subtle)' }}
@@ -247,26 +258,27 @@ export const MicPopover: React.FC<MicPopoverProps> = ({ micMeterElsRef, anchorRe
             </button>
           )}
 
-          {(diag.permissionStatus === 'denied' || diag.permissionStatus === 'restricted') && (
-            <>
-              <button
-                type="button"
-                data-testid="mic-open-settings-btn"
-                className="sw-btn sw-btn--compact"
-                onClick={() => void window.intonApi?.openMicPrivacySettings()}
-              >
-                SETTINGS
-              </button>
-              <button
-                type="button"
-                data-testid="mic-relaunch-btn"
-                className="sw-btn sw-btn--compact sw-btn--primary"
-                onClick={() => void window.intonApi?.relaunchApp()}
-              >
-                RELAUNCH
-              </button>
-            </>
-          )}
+          {hasElectronApi &&
+            (diag.permissionStatus === 'denied' || diag.permissionStatus === 'restricted') && (
+              <>
+                <button
+                  type="button"
+                  data-testid="mic-open-settings-btn"
+                  className="sw-btn sw-btn--compact"
+                  onClick={() => void window.intonApi?.openMicPrivacySettings()}
+                >
+                  SETTINGS
+                </button>
+                <button
+                  type="button"
+                  data-testid="mic-relaunch-btn"
+                  className="sw-btn sw-btn--compact sw-btn--primary"
+                  onClick={() => void window.intonApi?.relaunchApp()}
+                >
+                  RELAUNCH
+                </button>
+              </>
+            )}
         </div>
       </div>
 
@@ -590,6 +602,38 @@ export const MicPopover: React.FC<MicPopoverProps> = ({ micMeterElsRef, anchorRe
           to preserve singing formants.
         </div>
       )}
+
+      {/* Mobile / Web Wired Headphones Tip */}
+      {!diag.isMacOS && isMobile && (
+        <div
+          className="mt-2 pt-2 border-t"
+          style={{
+            borderColor: 'var(--bg-subtle)',
+            fontSize: '9.5px',
+            color: 'var(--ink-secondary)',
+          }}
+        >
+          Mobile Tip: Use wired USB-C / Lightning headphones for crisp <strong>L/R COMPARE</strong>{' '}
+          and low-latency vocal overdubs without Bluetooth HFP bandwidth drop.
+        </div>
+      )}
     </div>
   )
+
+  if (isMobile) {
+    return (
+      <div
+        className="sw-sheet-backdrop"
+        onMouseDown={(e) => {
+          if (e.target === e.currentTarget) {
+            setMicPopoverOpen(false)
+          }
+        }}
+      >
+        {panelBody}
+      </div>
+    )
+  }
+
+  return panelBody
 }

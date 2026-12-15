@@ -90,13 +90,14 @@ You can audition Inton's subtle pitch correction, interactive note-target editin
 
 ---
 
-## Install & Run on iPad
+## Run on iPhone, iPad & Any Browser (Zero-Install Web App)
 
-Inton also ships with a standalone browser / iPadOS PWA build target (`npm run build:web` → `dist-web/`) with touch-friendly note dragging, two-finger pinch-to-zoom, and browser-native `.inton` Save & Open archives that open identically on Mac and iPad.
+Inton runs **100% client-side in the browser with no install required** alongside the macOS Electron app (`npm run build:web` → `dist-web/`):
+- **iPhone-native Swiss UI** (portrait-first with thumb-zone Transport + `01 TRACKS / 02 PITCH / 03 TONE` workspaces, automatic landscape expansion, 108 px track rail, canvas-first Pitch Editor with `TUNING / SCALE & KEY` switcher, and bottom sheets for Project & Mic).
+- **Automatic browser session recovery (IndexedDB)** so reloading or backgrounding iOS Safari never loses recorded takes, plus **iOS Share Sheet / Files** delivery for `.inton` archives and 16/24-bit Stereo WAV exports.
+- **Offline-capable Service Worker** (`dist-web/sw.js`) and **automated GitHub Pages HTTPS deployment** (`.github/workflows/deploy-web.yml`) so Safari enables live microphone capture and `AudioWorklet` out of the box.
 
-See **[docs/IPAD.md](docs/IPAD.md)** for full step-by-step instructions covering both:
-- **Safari "Add to Home Screen" (PWA)** over HTTPS (Tailscale Serve, Cloudflare Pages, GitHub Pages, or Vercel — zero Xcode needed)
-- **Native iPadOS App** via **Capacitor + Xcode** over USB
+See **[docs/IPAD.md](docs/IPAD.md)** for full instructions covering zero-install HTTPS Web use (GitHub Pages, Tailscale Serve, Cloudflare Pages, Vercel), optional "Add to Home Screen", and native iOS/iPadOS Capacitor builds.
 
 ---
 
