@@ -201,6 +201,28 @@ input:focus-visible,
   cursor: not-allowed;
 }
 
+.sw-segmented--vertical {
+  flex-direction: column;
+}
+
+.sw-segmented--vertical .sw-segmented__item {
+  height: 21px;
+  padding: 0 7px;
+  font-size: 8.5px;
+  letter-spacing: 0.08em;
+  border-right: none;
+  border-bottom: 1px solid var(--border-hairline);
+}
+
+.sw-segmented--vertical .sw-segmented__item:first-child {
+  border-radius: calc(var(--radius-xs) - 1px) calc(var(--radius-xs) - 1px) 0 0;
+}
+
+.sw-segmented--vertical .sw-segmented__item:last-child {
+  border-bottom: none;
+  border-radius: 0 0 calc(var(--radius-xs) - 1px) calc(var(--radius-xs) - 1px);
+}
+
 /* Architectural select */
 .sw-select {
   height: 24px;

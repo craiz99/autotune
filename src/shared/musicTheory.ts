@@ -2,11 +2,55 @@ import type {
   EffectivePitchParams,
   NoteClass,
   NoteTargetOverride,
+  PitchPresetId,
   PitchSettings,
   Project,
   ScaleId,
   Track,
 } from './types'
+
+export interface PitchPresetDefinition {
+  id: PitchPresetId
+  label: string
+  patch: Pick<PitchSettings, 'strength' | 'glideMs' | 'vibratoPreserve'> &
+    Partial<Pick<PitchSettings, 'addVibratoDepthCents'>>
+}
+
+export const PITCH_PRESETS: readonly PitchPresetDefinition[] = [
+  {
+    id: 'subtle',
+    label: 'SUBTLE',
+    patch: { strength: 0.35, glideMs: 140, vibratoPreserve: 0.85 },
+  },
+  {
+    id: 'natural',
+    label: 'NATURAL',
+    patch: { strength: 0.6, glideMs: 80, vibratoPreserve: 0.7 },
+  },
+  {
+    id: 'hard',
+    label: 'HARD',
+    patch: { strength: 1.0, glideMs: 0, vibratoPreserve: 0, addVibratoDepthCents: 0 },
+  },
+] as const
+
+export function getActivePitchPreset(
+  pitch: Pick<PitchSettings, 'strength' | 'glideMs' | 'vibratoPreserve' | 'addVibratoDepthCents'>,
+): PitchPresetId | null {
+  for (const preset of PITCH_PRESETS) {
+    const p = preset.patch
+    if (
+      Math.abs(pitch.strength - p.strength) <= 0.005 &&
+      Math.abs(pitch.glideMs - p.glideMs) <= 0.5 &&
+      Math.abs(pitch.vibratoPreserve - p.vibratoPreserve) <= 0.005 &&
+      (p.addVibratoDepthCents === undefined ||
+        Math.abs(pitch.addVibratoDepthCents - p.addVibratoDepthCents) <= 0.5)
+    ) {
+      return preset.id
+    }
+  }
+  return null
+}
 
 export const NOTE_NAMES: readonly string[] = [
   'C',
@@ -131,7 +175,7 @@ export function getEffectivePitchParams(
     bypassed: p.bypassed,
     noteMask: getEffectiveNoteMask(project.projectKey, project.projectScale, p),
     strength: clamp(p.strength, 0, 1),
-    glideMs: clamp(p.glideMs, 10, 300),
+    glideMs: clamp(p.glideMs, 0, 300),
     vibratoPreserve: clamp(p.vibratoPreserve, 0, 1),
     addVibratoDepthCents: clamp(p.addVibratoDepthCents, 0, 80),
     addVibratoRateHz: clamp(p.addVibratoRateHz, 4.0, 7.5),

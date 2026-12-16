@@ -126,24 +126,51 @@ test('End-to-end Electron fake-mic recording, subtle pitch correction, added vib
       const bypassBtnBox = await page.getByTestId('pitch-bypass-btn').boundingBox()
       const resetNotesBox = await page.getByTestId('btn-reset-notes').boundingBox()
       const expandBtnBox = await page.getByTestId('btn-pitch-expand').boundingBox()
+      const hardPresetBox = await page.getByTestId('pitch-preset-hard').boundingBox()
+      const addVibOnsetBox = await page.getByTestId('pitch-add-vib-onset').boundingBox()
       expect(pitchSectionBox).not.toBeNull()
       expect(overrideScaleBox).not.toBeNull()
       expect(lrBtnBox).not.toBeNull()
       expect(bypassBtnBox).not.toBeNull()
       expect(resetNotesBox).not.toBeNull()
       expect(expandBtnBox).not.toBeNull()
-      if (pitchSectionBox && overrideScaleBox && lrBtnBox && bypassBtnBox && resetNotesBox && expandBtnBox) {
+      expect(hardPresetBox).not.toBeNull()
+      expect(addVibOnsetBox).not.toBeNull()
+      if (
+        pitchSectionBox &&
+        overrideScaleBox &&
+        lrBtnBox &&
+        bypassBtnBox &&
+        resetNotesBox &&
+        expandBtnBox &&
+        hardPresetBox &&
+        addVibOnsetBox
+      ) {
         const pitchRight = pitchSectionBox.x + pitchSectionBox.width + 1
+        const pitchBottom = pitchSectionBox.y + pitchSectionBox.height + 1
         expect(overrideScaleBox.x + overrideScaleBox.width).toBeLessThanOrEqual(pitchRight)
         expect(lrBtnBox.x + lrBtnBox.width).toBeLessThanOrEqual(pitchRight)
         expect(bypassBtnBox.x + bypassBtnBox.width).toBeLessThanOrEqual(pitchRight)
         expect(resetNotesBox.x + resetNotesBox.width).toBeLessThanOrEqual(pitchRight)
         expect(expandBtnBox.x + expandBtnBox.width).toBeLessThanOrEqual(pitchRight)
+        expect(hardPresetBox.x).toBeGreaterThanOrEqual(pitchSectionBox.x - 1)
+        expect(hardPresetBox.y + hardPresetBox.height).toBeLessThanOrEqual(pitchBottom)
+        expect(addVibOnsetBox.x + addVibOnsetBox.width).toBeLessThanOrEqual(pitchRight)
       }
     }
 
     await assertPitchHeaderFits()
     await page.screenshot({ path: join(screenshotDir, 'e2e_v4_min_viewport_1080_compact.png') })
+
+    // Verify one-click HARD preset sets 100% / 0ms / 0% / 0c and Undo reverts cleanly
+    await page.getByTestId('pitch-preset-hard').click()
+    await expect(page.getByTestId('pitch-preset-hard')).toHaveAttribute('aria-pressed', 'true')
+    await expect(page.getByTestId('pitch-glide')).toHaveAttribute('aria-valuenow', '0')
+    await expect(page.getByTestId('pitch-strength')).toHaveAttribute('aria-valuenow', '1')
+    await page.waitForTimeout(450)
+    await page.screenshot({ path: join(screenshotDir, 'e2e_hard_preset_demo.png') })
+    await page.keyboard.press(`${modKey}+z`)
+    await expect(page.getByTestId('pitch-glide')).toHaveAttribute('aria-valuenow', '80')
 
     // 2c. Expand Full-Width Pitch Editor at 1080x680 -> verify header fits AND Track 1 remains visible above drawer
     await page.getByTestId('btn-pitch-expand').click()

@@ -740,5 +740,35 @@ describe('dawStore', () => {
     useDawStore.getState().newProject()
     expect(useDawStore.getState().lrCompareTrackId).toBeNull()
   })
+
+  it('supports 0ms hard-tune glide and applies preset patches as one atomic Undo/Redo step', () => {
+    const trackId = useDawStore.getState().project.tracks[0].id
+    const pastBefore = useDawStore.getState().past.length
+
+    // Negative glideMs clamps to 0 (not 10)
+    useDawStore.getState().updateTrackPitch(trackId, { glideMs: -5 })
+    expect(useDawStore.getState().project.tracks[0].pitch.glideMs).toBe(0)
+
+    // Apply HARD preset patch atomically
+    useDawStore.getState().updateTrackPitch(trackId, {
+      enabled: true,
+      bypassed: false,
+      strength: 1.0,
+      glideMs: 0,
+      vibratoPreserve: 0,
+      addVibratoDepthCents: 0,
+    })
+    const hardPitch = useDawStore.getState().project.tracks[0].pitch
+    expect(hardPitch.strength).toBe(1)
+    expect(hardPitch.glideMs).toBe(0)
+    expect(hardPitch.vibratoPreserve).toBe(0)
+    expect(hardPitch.addVibratoDepthCents).toBe(0)
+    expect(useDawStore.getState().past).toHaveLength(pastBefore + 2)
+
+    // Single Undo reverts the entire HARD preset atomically
+    expect(useDawStore.getState().undo()).toBe(true)
+    expect(useDawStore.getState().project.tracks[0].pitch.strength).toBe(0.55)
+    expect(useDawStore.getState().project.tracks[0].pitch.vibratoPreserve).toBe(0.7)
+  })
 })
 

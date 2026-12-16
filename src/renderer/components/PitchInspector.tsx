@@ -1,12 +1,15 @@
 import React, { useCallback, useMemo, useState } from 'react'
 import { audioEngine } from '../../audio/audioEngine'
 import {
+  getActivePitchPreset,
   getEffectiveNoteMask,
   getEffectivePitchParams,
   isPitchProcessingActive,
   NOTE_NAMES,
+  PITCH_PRESETS,
   SCALE_DEFINITIONS,
 } from '../../shared/musicTheory'
+import type { PitchPresetDefinition } from '../../shared/musicTheory'
 import type { NoteClass, PitchMode, ScaleId, Track } from '../../shared/types'
 import { useDawStore } from '../../store/dawStore'
 import { Dial, ScrubReadout } from './Dial'
@@ -116,6 +119,20 @@ export const PitchInspector: React.FC<PitchInspectorProps> = ({
     )
   }, [inspectedClip, isBusyRecording, resetClipNoteOverrides, track.id])
 
+  const activePreset = getActivePitchPreset(pitch)
+
+  const handleApplyPreset = useCallback(
+    (preset: PitchPresetDefinition) => {
+      if (isBusyRecording) return
+      updateTrackPitch(track.id, {
+        enabled: true,
+        bypassed: false,
+        ...preset.patch,
+      })
+    },
+    [isBusyRecording, track.id, updateTrackPitch],
+  )
+
   const handleModeChange = (mode: PitchMode) => {
     if (mode === 'custom' && pitch.mode !== 'custom') {
       // Seed custom notes from current active scale/chromatic mask for smooth transition
@@ -188,6 +205,46 @@ export const PitchInspector: React.FC<PitchInspectorProps> = ({
 
         {mobileSubPanel === 'tuning' ? (
           <div className="flex flex-col gap-2">
+            <div className="flex items-center justify-between gap-2">
+              <span
+                style={{
+                  fontSize: '8.5px',
+                  fontWeight: 700,
+                  letterSpacing: '0.09em',
+                  color: 'var(--ink-muted)',
+                }}
+              >
+                STYLE
+              </span>
+              <div
+                className="sw-segmented"
+                role="group"
+                aria-label="Pitch tuning presets"
+                style={{ opacity: controlsDimmed ? 0.5 : 1 }}
+              >
+                {PITCH_PRESETS.map((preset) => {
+                  const isActive = !controlsDimmed && activePreset === preset.id
+                  return (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      data-testid={`pitch-preset-${preset.id}`}
+                      aria-pressed={isActive}
+                      disabled={isBusyRecording}
+                      onClick={(e) => {
+                        e.currentTarget.blur()
+                        handleApplyPreset(preset)
+                      }}
+                      className={`sw-segmented__item ${isActive ? 'is-active' : ''}`}
+                      style={{ height: 22, padding: '0 8px', fontSize: '8.5px' }}
+                    >
+                      {preset.label}
+                    </button>
+                  )
+                })}
+              </div>
+            </div>
+
             <div className={`grid ${isMobileLandscape ? 'grid-cols-2 gap-y-2.5 gap-x-2' : 'grid-cols-4 gap-1'} items-center pt-0.5`}>
               <Dial
                 label="STRENGTH"
@@ -209,7 +266,7 @@ export const PitchInspector: React.FC<PitchInspectorProps> = ({
               <Dial
                 label="GLIDE"
                 value={pitch.glideMs}
-                min={10}
+                min={0}
                 max={300}
                 step={1}
                 defaultValue={80}
@@ -862,10 +919,38 @@ export const PitchInspector: React.FC<PitchInspectorProps> = ({
         onScrubFrame={onScrubFrame}
       />
 
-      {/* Single Balanced Bottom Dial Row: Correction | Add Vibrato */}
-      <div className="flex items-center justify-evenly gap-4 pt-0.5 shrink-0">
-        {/* Left Group: Subtle Correction */}
-        <div className="flex items-center gap-5">
+      {/* Single Balanced Bottom Dial Row: Presets + Correction | Add Vibrato */}
+      <div className="flex items-center justify-evenly gap-3 pt-0.5 shrink-0">
+        {/* Left Group: Tuning Presets + Correction Dials */}
+        <div className="flex items-center gap-3.5">
+          <div
+            className="sw-segmented sw-segmented--vertical shrink-0"
+            role="group"
+            aria-label="Pitch tuning presets"
+            style={{ opacity: controlsDimmed ? 0.5 : 1 }}
+          >
+            {PITCH_PRESETS.map((preset) => {
+              const isActive = !controlsDimmed && activePreset === preset.id
+              return (
+                <button
+                  key={preset.id}
+                  type="button"
+                  data-testid={`pitch-preset-${preset.id}`}
+                  aria-pressed={isActive}
+                  disabled={isBusyRecording}
+                  title={`Apply ${preset.label} tuning preset`}
+                  onClick={(e) => {
+                    e.currentTarget.blur()
+                    handleApplyPreset(preset)
+                  }}
+                  className={`sw-segmented__item ${isActive ? 'is-active' : ''}`}
+                >
+                  {preset.label}
+                </button>
+              )
+            })}
+          </div>
+
           <Dial
             label="STRENGTH"
             value={pitch.strength}
@@ -886,7 +971,7 @@ export const PitchInspector: React.FC<PitchInspectorProps> = ({
           <Dial
             label="GLIDE"
             value={pitch.glideMs}
-            min={10}
+            min={0}
             max={300}
             step={1}
             defaultValue={80}

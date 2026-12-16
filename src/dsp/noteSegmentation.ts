@@ -71,6 +71,7 @@ function computeSliceStats(
   slowMidi: Float32Array,
   startFrame: number,
   endFrame: number,
+  hopSec: number,
 ): RawNoteSlice | null {
   let sumRaw = 0
   let countRaw = 0
@@ -92,7 +93,42 @@ function computeSliceStats(
 
   if (countSlow === 0 && countRaw === 0) return null
   const meanRawMidi = countRaw > 0 ? sumRaw / countRaw : sumSlow / countSlow
-  const meanSlowMidi = countSlow > 0 ? sumSlow / countSlow : meanRawMidi
+
+  // Prefer steady interior frames (slope < 5.0 st/s) for meanSlowMidi so entry/exit portamento
+  // tails do not bias a note's acoustic center on legato phrases.
+  const k20 = Math.max(1, Math.round(0.02 / hopSec))
+  const dt20 = k20 * hopSec
+  let steadySum = 0
+  let steadyCount = 0
+  if (countSlow >= k20 + 2) {
+    for (let i = startFrame; i <= endFrame; i++) {
+      const s = slowMidi[i]
+      if (!Number.isFinite(s)) continue
+      const prevIdx = Math.max(startFrame, i - k20)
+      const nextIdx = Math.min(endFrame, i + k20)
+      const sPrev = slowMidi[prevIdx]
+      const sNext = slowMidi[nextIdx]
+      const leftSlope =
+        prevIdx < i && Number.isFinite(sPrev)
+          ? Math.abs(s - sPrev) / ((i - prevIdx) * hopSec)
+          : 0
+      const rightSlope =
+        nextIdx > i && Number.isFinite(sNext)
+          ? Math.abs(sNext - s) / ((nextIdx - i) * hopSec)
+          : 0
+      if (leftSlope < 5.0 && rightSlope < 5.0 && dt20 > 0) {
+        steadySum += s
+        steadyCount++
+      }
+    }
+  }
+
+  const meanSlowMidi =
+    steadyCount >= Math.max(3, Math.floor(countSlow * 0.25))
+      ? steadySum / steadyCount
+      : countSlow > 0
+        ? sumSlow / countSlow
+        : meanRawMidi
   return { startFrame, endFrame, meanRawMidi, meanSlowMidi }
 }
 
@@ -112,6 +148,8 @@ export function segmentBaseNotes(
   const hopSec = analysis.hopSamples / analysis.sampleRate
   const devMinFrames = Math.max(2, Math.round(0.025 / hopSec))
   const chromMinFrames = Math.max(3, Math.round(0.035 / hopSec))
+  const settleStepFrames = Math.max(1, Math.round(0.02 / hopSec))
+  const maxSettleFrames = Math.max(4, Math.round(0.22 / hopSec))
   const minMergedNoteSec = 0.045
   const minIsolatedNoteSec = 0.02
 
@@ -203,11 +241,33 @@ export function segmentBaseNotes(
             ? devStart
             : chromStart
 
+        // If the singer is mid-portamento (actively gliding in the same direction), wait for
+        // the slide to settle onto the destination note so we never spawn a phantom mid-slide note.
+        const dir = sVal >= anchorSlow ? 1 : -1
+        let settledIdx = i
+        let settledVal = sVal
+        const settleLimit = Math.min(segEnd, i + maxSettleFrames)
+        while (settledIdx < settleLimit) {
+          const nextOne = getSlow(settledIdx + 1)
+          const stepDelta = Number.isFinite(nextOne) ? (nextOne - settledVal) * dir : 0
+          const lookIdx = Math.min(segEnd, settledIdx + settleStepFrames)
+          const lookVal = getSlow(lookIdx)
+          const lookDt = (lookIdx - settledIdx) * hopSec
+          const lookSlope =
+            lookDt > 0 && Number.isFinite(lookVal) ? ((lookVal - settledVal) * dir) / lookDt : 0
+          if (stepDelta > 0.01 && lookSlope > 4.5) {
+            settledIdx++
+            settledVal = nextOne
+          } else {
+            break
+          }
+        }
+
         // Place split frame at midpoint crossing between old anchor and settled pitch
-        const midpointMidi = 0.5 * (anchorSlow + sVal)
-        const goingUp = sVal >= anchorSlow
+        const midpointMidi = 0.5 * (anchorSlow + settledVal)
+        const goingUp = settledVal >= anchorSlow
         let splitFrame = triggerStart
-        for (let f = triggerStart; f <= i; f++) {
+        for (let f = triggerStart; f <= settledIdx; f++) {
           const fv = getSlow(f)
           if (!Number.isFinite(fv)) continue
           if ((goingUp && fv >= midpointMidi) || (!goingUp && fv <= midpointMidi)) {
@@ -215,19 +275,26 @@ export function segmentBaseNotes(
             break
           }
         }
-        splitFrame = Math.max(noteStart + 1, Math.min(i, splitFrame))
+        splitFrame = Math.max(noteStart + 1, Math.min(settledIdx, splitFrame))
 
-        const prevSlice = computeSliceStats(analysis.rawMidi, slowMidi, noteStart, splitFrame - 1)
+        const prevSlice = computeSliceStats(
+          analysis.rawMidi,
+          slowMidi,
+          noteStart,
+          splitFrame - 1,
+          hopSec,
+        )
         if (prevSlice) {
           rawSlices.push(prevSlice)
         }
 
-        // Start new note anchored at the confirmed settled pitch
+        // Start new note anchored at the confirmed settled pitch and resume scanning after settle
         noteStart = splitFrame
-        noteSumSlow = sVal
+        noteSumSlow = settledVal
         noteCount = 1
-        anchorSlow = sVal
-        anchorChrom = Math.round(sVal)
+        anchorSlow = settledVal
+        anchorChrom = Math.round(settledVal)
+        i = settledIdx
 
         devStart = -1
         devCount = 0
@@ -244,7 +311,7 @@ export function segmentBaseNotes(
       }
     }
 
-    const tailSlice = computeSliceStats(analysis.rawMidi, slowMidi, noteStart, segEnd)
+    const tailSlice = computeSliceStats(analysis.rawMidi, slowMidi, noteStart, segEnd, hopSec)
     if (tailSlice) {
       rawSlices.push(tailSlice)
     }
@@ -286,6 +353,7 @@ export function segmentBaseNotes(
         slowMidi,
         rawSlices[lo].startFrame,
         rawSlices[hi].endFrame,
+        hopSec,
       )
       if (merged) {
         rawSlices.splice(lo, 2, merged)
