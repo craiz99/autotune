@@ -854,7 +854,7 @@ export const useDawStore = create<DawStore>()((set, get) => {
           strength:
             patch.strength !== undefined ? clamp(patch.strength, 0, 1) : target.pitch.strength,
           glideMs:
-            patch.glideMs !== undefined ? clamp(patch.glideMs, 10, 300) : target.pitch.glideMs,
+            patch.glideMs !== undefined ? clamp(patch.glideMs, 0, 300) : target.pitch.glideMs,
           vibratoPreserve:
             patch.vibratoPreserve !== undefined
               ? clamp(patch.vibratoPreserve, 0, 1)

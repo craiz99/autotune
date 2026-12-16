@@ -5,6 +5,7 @@ import {
   clamp,
   ensureNonEmptyMask,
   findNearestAllowedMidi,
+  getActivePitchPreset,
   getEffectiveNoteMask,
   getEffectivePitchParams,
   getScaleLabel,
@@ -14,6 +15,7 @@ import {
   isPitchProcessingActive,
   midiToHz,
   midiToNoteName,
+  PITCH_PRESETS,
   SCALE_DEFINITIONS,
 } from '@shared/musicTheory'
 import { createDefaultPitchSettings, type EffectivePitchParams } from '@shared/types'
@@ -219,7 +221,7 @@ describe('musicTheory', () => {
   it('clamps out-of-range pitch params cleanly in getEffectivePitchParams', () => {
     const pitch = createDefaultPitchSettings('vocal')
     pitch.strength = 2.5
-    pitch.glideMs = 2
+    pitch.glideMs = -5
     pitch.vibratoPreserve = -0.3
     pitch.addVibratoDepthCents = 120
     pitch.addVibratoRateHz = 12
@@ -227,11 +229,57 @@ describe('musicTheory', () => {
 
     const eff = getEffectivePitchParams({ projectKey: 0, projectScale: 'major' }, { pitch })
     expect(eff.strength).toBe(1)
-    expect(eff.glideMs).toBe(10)
+    expect(eff.glideMs).toBe(0)
     expect(eff.vibratoPreserve).toBe(0)
     expect(eff.addVibratoDepthCents).toBe(80)
     expect(eff.addVibratoRateHz).toBe(7.5)
     expect(eff.addVibratoOnsetMs).toBe(500)
     expect(clamp(Number.NaN, 0, 10)).toBe(0)
+  })
+
+  it('matches SUBTLE / NATURAL / HARD pitch presets accurately via getActivePitchPreset', () => {
+    expect(PITCH_PRESETS.map((p) => p.id)).toEqual(['subtle', 'natural', 'hard'])
+
+    const pitch = createDefaultPitchSettings('vocal')
+    // Default new vocal track is 55% strength (not an exact preset)
+    expect(getActivePitchPreset(pitch)).toBeNull()
+
+    // SUBTLE preserves any addVibratoDepthCents
+    expect(
+      getActivePitchPreset({
+        strength: 0.35,
+        glideMs: 140,
+        vibratoPreserve: 0.85,
+        addVibratoDepthCents: 25,
+      }),
+    ).toBe('subtle')
+
+    // NATURAL preserves any addVibratoDepthCents
+    expect(
+      getActivePitchPreset({
+        strength: 0.6,
+        glideMs: 80,
+        vibratoPreserve: 0.7,
+        addVibratoDepthCents: 25,
+      }),
+    ).toBe('natural')
+
+    // HARD requires addVibratoDepthCents === 0 for unmistakable flat robotic tuning
+    expect(
+      getActivePitchPreset({
+        strength: 1.0,
+        glideMs: 0,
+        vibratoPreserve: 0,
+        addVibratoDepthCents: 0,
+      }),
+    ).toBe('hard')
+    expect(
+      getActivePitchPreset({
+        strength: 1.0,
+        glideMs: 0,
+        vibratoPreserve: 0,
+        addVibratoDepthCents: 25,
+      }),
+    ).toBeNull()
   })
 })

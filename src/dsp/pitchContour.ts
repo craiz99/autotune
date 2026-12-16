@@ -171,26 +171,32 @@ export function computePitchContourDetailed(
   const hopMs = hopSec * 1000
 
   const strength = clamp(params.strength, 0, 1)
-  const glideMs = clamp(params.glideMs, 10, 300)
+  const glideMs = clamp(params.glideMs, 0, 300)
   const vibratoPreserve = clamp(params.vibratoPreserve, 0, 1)
   const addVibDepthCents = clamp(params.addVibratoDepthCents, 0, 80)
   const addVibRateHz = clamp(params.addVibratoRateHz, 4.0, 7.5)
   const addVibOnsetSec = clamp(params.addVibratoOnsetMs, 0, 500) / 1000
 
-  const alphaGlide = 1 - Math.exp(-hopMs / glideMs)
-  const edgeGlideMs = Math.min(glideMs, 30)
-  const alphaEdgeGlide = 1 - Math.exp(-hopMs / edgeGlideMs)
+  // Continuous naturalness ramp: 0 at glideMs = 0ms (crisp hard-tune), 1 by 45ms+ (organic glides)
+  const naturalness = smoothstep(0, 45, glideMs)
+  const causalBodyMs = Math.min(glideMs * 0.5, 40)
+  const causalEdgeMs = Math.min(glideMs, 25)
+  const alphaGlide = causalBodyMs <= 0 ? 1 : 1 - Math.exp(-hopMs / causalBodyMs)
+  const alphaEdgeGlide = causalEdgeMs <= 0 ? 1 : 1 - Math.exp(-hopMs / causalEdgeMs)
   const edgeMinFrames = Math.max(1, Math.round(40 / hopMs))
   const edgeMaxFrames = Math.max(edgeMinFrames, Math.round(150 / hopMs))
 
-  // Build per-frame baseNote meanSlowMidi + override lookup
+  // Build per-frame detectedNote meanSlowMidi + scale-resolved autoTargetMidi + override lookup
   const frameNoteMeanSlow = new Float64Array(numFrames)
   frameNoteMeanSlow.fill(Number.NaN)
-  for (const bn of baseNotes) {
-    const start = Math.max(0, bn.startFrame)
-    const end = Math.min(numFrames - 1, bn.endFrame)
+  const frameAutoTarget = new Float64Array(numFrames)
+  frameAutoTarget.fill(Number.NaN)
+  for (const dn of detectedNotes) {
+    const start = Math.max(0, dn.startFrame)
+    const end = Math.min(numFrames - 1, dn.endFrame)
     for (let i = start; i <= end; i++) {
-      frameNoteMeanSlow[i] = bn.meanSlowMidi
+      frameNoteMeanSlow[i] = dn.meanSlowMidi
+      frameAutoTarget[i] = dn.autoTargetMidi
     }
   }
 
@@ -250,6 +256,10 @@ export function computePitchContourDetailed(
     const mVib = new Float64Array(len)
     const targets = new Float64Array(len)
     const isOverridden = new Uint8Array(len)
+    const noteShift = new Float64Array(len)
+    const fineShift = new Float64Array(len)
+    const blendedNoteShift = new Float64Array(len)
+    const fineDuck = new Float64Array(len)
     const desiredShift = new Float64Array(len)
     const smoothedShift = new Float64Array(len)
     const segCorrDelta = new Float64Array(len)
@@ -276,15 +286,19 @@ export function computePitchContourDetailed(
     }
     if (!hasAnyValid) continue
 
-    // 2a. Compute per-frame targets & desired center shift (isolating prevAutoTarget from overrides)
+    // 2a. Compute per-frame note-anchored targets and decomposed (noteShift + fineShift)
+    //     Using resolved detectedNote targets eliminates intermediate scale-tone stair-stepping
+    //     during smooth legato glides while preserving zero hysteresis bleed across override edges.
     let prevAutoTarget: number | null = null
     let lastValidTarget = Number.NaN
-    let lastValidDesiredShift = 0
+    let lastValidNoteShift = 0
+    let lastValidFineShift = 0
     for (let k = 0; k < len; k++) {
       if (valid[k] === 0) {
         isOverridden[k] = k > 0 ? isOverridden[k - 1] : 0
         targets[k] = lastValidTarget
-        desiredShift[k] = lastValidDesiredShift
+        noteShift[k] = lastValidNoteShift
+        fineShift[k] = lastValidFineShift
         continue
       }
       const idx = s + k
@@ -298,20 +312,108 @@ export function computePitchContourDetailed(
           ? frameNoteMeanSlow[idx]
           : mSlow[k]
         // 100% coarse transposition + strength-scaled fine tightening around note mean
-        desiredShift[k] = (ovTarget - noteMeanSlow) + strength * (noteMeanSlow - mSlow[k])
+        noteShift[k] = ovTarget - noteMeanSlow
+        fineShift[k] = strength * (noteMeanSlow - mSlow[k])
       } else {
         isOverridden[k] = 0
-        const t = findNearestAllowedMidi(mSlow[k], noteMask, prevAutoTarget, 15)
-        targets[k] = t
-        targetMidi[idx] = t
-        prevAutoTarget = t
-        desiredShift[k] = strength * (t - mSlow[k])
+        const noteAutoT = frameAutoTarget[idx]
+        if (Number.isFinite(noteAutoT)) {
+          targets[k] = noteAutoT
+          targetMidi[idx] = noteAutoT
+          prevAutoTarget = noteAutoT
+          const noteMeanSlow = Number.isFinite(frameNoteMeanSlow[idx])
+            ? frameNoteMeanSlow[idx]
+            : mSlow[k]
+          noteShift[k] = strength * (noteAutoT - noteMeanSlow)
+          fineShift[k] = strength * (noteMeanSlow - mSlow[k])
+        } else {
+          const t = findNearestAllowedMidi(mSlow[k], noteMask, prevAutoTarget, 15)
+          targets[k] = t
+          targetMidi[idx] = t
+          prevAutoTarget = t
+          noteShift[k] = strength * (t - mSlow[k])
+          fineShift[k] = 0
+        }
       }
       lastValidTarget = targets[k]
-      lastValidDesiredShift = desiredShift[k]
+      lastValidNoteShift = noteShift[k]
+      lastValidFineShift = fineShift[k]
     }
 
-    // 2b. Causal 1-pole glide filter with edge-capped tau (<= 30ms) across override boundaries
+    // 2b. Glide-scaled symmetric transition blending across intra-segment note/override boundaries:
+    //     - At glideMs = 0ms (naturalness = 0): zero blending & full fine tightening -> crisp hard-tune step
+    //     - At glideMs > 0ms: smoothly S-curve noteShift and duck fineShift across the boundary so
+    //       natural portamento glides remain monotonic with zero pre-dip, overshoot, or stair-stepping.
+    for (let k = 0; k < len; k++) {
+      blendedNoteShift[k] = noteShift[k]
+      fineDuck[k] = 1.0
+    }
+
+    if (glideMs > 0) {
+      interface TargetRun {
+        startK: number
+        endK: number
+        isOv: number
+        target: number
+        shift: number
+      }
+      const runs: TargetRun[] = []
+      for (let k = 0; k < len; k++) {
+        if (valid[k] === 0) continue
+        const prevRun = runs[runs.length - 1]
+        if (
+          prevRun &&
+          prevRun.isOv === isOverridden[k] &&
+          prevRun.target === targets[k] &&
+          Math.abs(prevRun.shift - noteShift[k]) < 1e-6
+        ) {
+          prevRun.endK = k
+        } else {
+          runs.push({
+            startK: k,
+            endK: k,
+            isOv: isOverridden[k],
+            target: targets[k],
+            shift: noteShift[k],
+          })
+        }
+      }
+
+      for (let r = 0; r < runs.length - 1; r++) {
+        const left = runs[r]
+        const right = runs[r + 1]
+        const b = right.startK
+        const isOvEdge = left.isOv === 1 || right.isOv === 1
+        const halfMs = isOvEdge ? Math.min(glideMs * 0.6, 50) : Math.min(glideMs * 0.75, 80)
+        const rawHalfW = Math.round(halfMs / hopMs)
+        const maxLeft = Math.floor((left.endK - left.startK + 1) * 0.35)
+        const maxRight = Math.floor((right.endK - right.startK + 1) * 0.35)
+        const halfW = Math.min(rawHalfW, maxLeft, maxRight)
+        if (halfW < 1) continue
+
+        const winStart = Math.max(left.startK, b - halfW)
+        const winEnd = Math.min(right.endK, b + halfW - 1)
+        const span = 2 * halfW
+        for (let k = winStart; k <= winEnd; k++) {
+          if (valid[k] === 0) continue
+          const u = clamp((k - (b - halfW) + 0.5) / span, 0, 1)
+          const sCurve = u * u * (3 - 2 * u)
+          blendedNoteShift[k] = left.shift + sCurve * (right.shift - left.shift)
+          const dist = Math.abs(u - 0.5) * 2
+          const bell = 0.5 * (1 + Math.cos(Math.PI * dist))
+          const duck = 1 - naturalness * bell
+          if (duck < fineDuck[k]) {
+            fineDuck[k] = duck
+          }
+        }
+      }
+    }
+
+    for (let k = 0; k < len; k++) {
+      desiredShift[k] = valid[k] === 1 ? blendedNoteShift[k] + fineDuck[k] * fineShift[k] : 0
+    }
+
+    // 2c. Causal 1-pole glide filter with robust onset median initialization (immune to 1-frame spikes)
     let edgeMinRemaining = 0
     let edgeMaxRemaining = 0
     let hasInitializedGlide = false
@@ -326,7 +428,20 @@ export function computePitchContourDetailed(
         continue
       }
       if (!hasInitializedGlide) {
-        smoothedShift[k] = desiredShift[k]
+        if (glideMs <= 0) {
+          smoothedShift[k] = desiredShift[k]
+        } else {
+          // Initialize from the median of up to the first 3 valid frames so a single onset glitch
+          // cannot launch a multi-frame causal spike.
+          const initSamples: number[] = []
+          for (let j = k; j < len && initSamples.length < 3; j++) {
+            if (valid[j] === 1) initSamples.push(desiredShift[j])
+          }
+          initSamples.sort((a, b) => a - b)
+          const initMedian = initSamples[initSamples.length >>> 1]
+          smoothedShift[k] =
+            Math.abs(desiredShift[k] - initMedian) > 3.0 ? initMedian : desiredShift[k]
+        }
         hasInitializedGlide = true
       } else {
         const edgeTransition =

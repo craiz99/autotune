@@ -676,5 +676,123 @@ describe('pitchContour & added vibrato', () => {
     }
     expect(Math.abs(detail.correctedMidi[40] - 60.0)).toBeLessThan(0.5)
   })
+
+  it('keeps smooth legato portamento monotonic at GLIDE=80ms (no F4 stair-stepping) and snaps crisply at GLIDE=0ms (HARD)', () => {
+    const fs = 48000
+    // Smooth 110ms portamento E4 (-28c) -> G4 (+25c) in C Major (F4=65 is in-scale between them)
+    const dry = synthLegatoStep(63.72, 67.25, 0.7, 1.4, fs, 110, 'a')
+    const analysis = analyzeAudio([dry], fs)
+    expect(analysis.baseNotes!.length).toBe(2)
+
+    // 1. NATURAL (strength=0.65, glideMs=80, preserve=0.70):
+    //    No frame should ever target F4 (65), and correctedMidi glides monotonically without pre-dip or overshoot.
+    const natural = computePitchContourDetailed(
+      analysis,
+      makeParams({ strength: 0.65, glideMs: 80, vibratoPreserve: 0.7 }),
+    )
+    for (let i = 0; i < natural.targetMidi.length; i++) {
+      if (natural.voiced[i] === 1 && Number.isFinite(natural.targetMidi[i])) {
+        expect(natural.targetMidi[i]).not.toBe(65)
+      }
+    }
+
+    const glideVals: number[] = []
+    for (let i = 0; i < analysis.frameCentersSec.length; i++) {
+      const t = analysis.frameCentersSec[i]
+      if (t >= 0.62 && t <= 0.78 && analysis.voiced[i] === 1) {
+        glideVals.push(natural.correctedMidi[i])
+      }
+    }
+    expect(glideVals.length).toBeGreaterThan(20)
+    // Verify smooth monotonic rise (allow tiny <= 0.04 st jitter from YIN quantization, zero pre-dip!)
+    for (let i = 1; i < glideVals.length; i++) {
+      expect(glideVals[i] - glideVals[i - 1]).toBeGreaterThan(-0.04)
+    }
+
+    // 2. HARD (strength=1.0, glideMs=0, vibratoPreserve=0):
+    //    Dead-flat E4 (64.00) -> instantaneous step -> dead-flat G4 (67.00)
+    const hard = computePitchContourDetailed(
+      analysis,
+      makeParams({ strength: 1.0, glideMs: 0, vibratoPreserve: 0, addVibratoDepthCents: 0 }),
+    )
+    const splitFrame = analysis.baseNotes![1].startFrame
+    expect(Math.abs(hard.correctedMidi[splitFrame - 1] - 64.0) * 100).toBeLessThan(2.0)
+    expect(Math.abs(hard.correctedMidi[splitFrame] - 67.0) * 100).toBeLessThan(2.0)
+  })
+
+  it('prevents onset outlier spikes and produces smooth monotonic override transitions across large leaps', () => {
+    const fs = 48000
+    const hopSamples = 240
+    // Synthetic segment with a severe 1-frame onset glitch (rawMidi[0] = 40 -> -27 st below G4!)
+    // followed by G4 (67.22) for 80 frames, with manual override down to E4 (64).
+    const numFrames = 80
+    const frameCentersSec = new Float32Array(numFrames)
+    const rawMidi = new Float32Array(numFrames)
+    const voiced = new Uint8Array(numFrames)
+    const voicingConfidence = new Float32Array(numFrames)
+    const rms = new Float32Array(numFrames)
+    for (let i = 0; i < numFrames; i++) {
+      frameCentersSec[i] = (i * hopSamples + 512) / fs
+      rawMidi[i] = i === 0 ? 40.0 : 67.22
+      voiced[i] = 1
+      voicingConfidence[i] = 0.99
+      rms[i] = 0.3
+    }
+    const analysis = {
+      sampleRate: fs,
+      hopSamples,
+      windowSamples: 1024,
+      frameCentersSec,
+      rawMidi,
+      voiced,
+      voicingConfidence,
+      rms,
+      analysisMarks: new Float64Array(0),
+      voicedSegments: [
+        { startFrame: 0, endFrame: numFrames - 1, startSample: 0, endSample: numFrames * hopSamples },
+      ],
+    }
+
+    const detail = computePitchContourDetailed(
+      analysis,
+      makeParams({
+        strength: 0.65,
+        glideMs: 80,
+        vibratoPreserve: 0.7,
+        noteOverrides: [{ startSec: 0, endSec: 0.5, targetMidi: 64 }],
+      }),
+    )
+
+    // Frame 1 (first true G4 frame) must NOT shoot up to A#5 (82) from causal glide poisoning!
+    for (let i = 1; i < numFrames; i++) {
+      expect(detail.correctedMidi[i]).toBeGreaterThan(63.0)
+      expect(detail.correctedMidi[i]).toBeLessThan(65.5)
+    }
+
+    // Also verify large opposite-direction manual overrides across a legato glide (D5=74 -> E4=64)
+    const legato = synthLegatoStep(68.7, 67.22, 0.7, 1.4, fs, 110, 'a')
+    const legatoAnalysis = analyzeAudio([legato], fs)
+    expect(legatoAnalysis.baseNotes!.length).toBe(2)
+    const [n1, n2] = legatoAnalysis.baseNotes!
+    const leap = computePitchContourDetailed(
+      legatoAnalysis,
+      makeParams({
+        strength: 0.65,
+        glideMs: 80,
+        vibratoPreserve: 0.7,
+        noteOverrides: [
+          { startSec: n1.startSec, endSec: n1.endSec, targetMidi: 74 },
+          { startSec: n2.startSec, endSec: n2.endSec, targetMidi: 64 },
+        ],
+      }),
+    )
+    for (let i = 0; i < leap.correctedMidi.length; i++) {
+      if (leap.voiced[i] === 1 && Number.isFinite(leap.correctedMidi[i])) {
+        // Strictly bounded within [63.5, 74.5] — zero overshoot or vertical needle spikes
+        expect(leap.correctedMidi[i]).toBeGreaterThan(63.5)
+        expect(leap.correctedMidi[i]).toBeLessThan(74.5)
+      }
+    }
+  })
 })
 

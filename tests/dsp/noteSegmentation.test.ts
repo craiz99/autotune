@@ -233,4 +233,19 @@ describe('noteSegmentation', () => {
       expect(a.endSec).toBeCloseTo(exactMid, 9)
     }
   })
+
+  it('segments smooth 110ms portamento glides into exact notes without phantom intermediate notes', () => {
+    const fs = 48000
+    // Smooth 110ms E4 (-28c) -> G4 (+25c) portamento (+3.53 st across F4/F#4)
+    const dry = synthLegatoStep(63.72, 67.25, 0.7, 1.4, fs, 110, 'a')
+    const analysis = analyzeAudio([dry], fs)
+    const notes = analysis.baseNotes!
+
+    // Must produce exactly 2 notes (E4 and G4) with zero phantom F4/F#4 note mid-slide
+    expect(notes.length).toBe(2)
+    expect(Math.abs(notes[0].meanSlowMidi - 63.72)).toBeLessThan(0.08)
+    expect(Math.abs(notes[1].meanSlowMidi - 67.25)).toBeLessThan(0.08)
+    expect(Math.abs(notes[0].endSec - 0.7)).toBeLessThan(0.05)
+    expect(notes[0].endSec).toBe(notes[1].startSec)
+  })
 })

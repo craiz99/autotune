@@ -765,6 +765,90 @@ export function analyzeYin(mono: Float32Array, sampleRate: number): YinAnalysisR
     }
   }
 
+  // Suppress 1-3 frame onset/offset attack outliers and isolated 1-2 frame impulse blips
+  // inside each voiced segment so octave/subharmonic glitches never poison downstream glide state.
+  const medianOf = (vals: number[]): number => {
+    vals.sort((a, b) => a - b)
+    return vals[vals.length >>> 1]
+  }
+  for (const seg of voicedSegments) {
+    const segLen = seg.endFrame - seg.startFrame + 1
+    if (segLen < 7) continue
+
+    const edgeGuard = Math.min(3, Math.floor((segLen - 3) / 2))
+
+    // 1. Onset edge guard (first 1..3 frames vs median of next 5 interior frames)
+    const onsetRefVals: number[] = []
+    for (let k = edgeGuard; k < Math.min(segLen, edgeGuard + 5); k++) {
+      const v = rawMidi[seg.startFrame + k]
+      if (Number.isFinite(v)) onsetRefVals.push(v)
+    }
+    if (onsetRefVals.length > 0) {
+      const onsetMed = medianOf(onsetRefVals)
+      const anchorVal = Number.isFinite(rawMidi[seg.startFrame + edgeGuard]) &&
+        Math.abs(rawMidi[seg.startFrame + edgeGuard] - onsetMed) < 4.0
+        ? rawMidi[seg.startFrame + edgeGuard]
+        : onsetMed
+      for (let k = 0; k < edgeGuard; k++) {
+        const idx = seg.startFrame + k
+        if (Number.isFinite(rawMidi[idx]) && Math.abs(rawMidi[idx] - onsetMed) >= 4.0) {
+          rawMidi[idx] = anchorVal
+        }
+      }
+    }
+
+    // 2. Offset edge guard (last 1..3 frames vs median of preceding 5 interior frames)
+    const offsetRefVals: number[] = []
+    for (let k = Math.max(0, segLen - edgeGuard - 5); k < segLen - edgeGuard; k++) {
+      const v = rawMidi[seg.startFrame + k]
+      if (Number.isFinite(v)) offsetRefVals.push(v)
+    }
+    if (offsetRefVals.length > 0) {
+      const offsetMed = medianOf(offsetRefVals)
+      const tailAnchorIdx = seg.endFrame - edgeGuard
+      const anchorVal = Number.isFinite(rawMidi[tailAnchorIdx]) &&
+        Math.abs(rawMidi[tailAnchorIdx] - offsetMed) < 4.0
+        ? rawMidi[tailAnchorIdx]
+        : offsetMed
+      for (let k = 0; k < edgeGuard; k++) {
+        const idx = seg.endFrame - k
+        if (Number.isFinite(rawMidi[idx]) && Math.abs(rawMidi[idx] - offsetMed) >= 4.0) {
+          rawMidi[idx] = anchorVal
+        }
+      }
+    }
+
+    // 3. Interior 1-frame and 2-frame impulse despike (>= 5 st jump away from consistent neighbors)
+    for (let i = seg.startFrame + 1; i <= seg.endFrame - 1; i++) {
+      const prev = rawMidi[i - 1]
+      const curr = rawMidi[i]
+      const next = rawMidi[i + 1]
+      if (!Number.isFinite(prev) || !Number.isFinite(curr) || !Number.isFinite(next)) continue
+
+      if (
+        Math.abs(curr - prev) >= 5.0 &&
+        Math.abs(curr - next) >= 5.0 &&
+        Math.abs(prev - next) <= 2.5
+      ) {
+        rawMidi[i] = 0.5 * (prev + next)
+        continue
+      }
+
+      if (i + 2 <= seg.endFrame) {
+        const next2 = rawMidi[i + 2]
+        if (
+          Number.isFinite(next2) &&
+          Math.abs(curr - prev) >= 5.0 &&
+          Math.abs(next - next2) >= 5.0 &&
+          Math.abs(prev - next2) <= 2.5
+        ) {
+          rawMidi[i] = prev + (next2 - prev) / 3
+          rawMidi[i + 1] = prev + (2 * (next2 - prev)) / 3
+        }
+      }
+    }
+  }
+
   return {
     sampleRate,
     hopSamples,

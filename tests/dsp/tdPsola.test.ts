@@ -229,13 +229,39 @@ describe('TD-PSOLA pitch shifting, formant preservation, and performance', () =>
     expect(Number.isFinite(irNanL[0])).toBe(true)
     expect(Number.isFinite(irNanR[0])).toBe(true)
 
-    // Demo session sanity check
+    // Continuous legato demo session sanity check (1 seamless voiced phrase, 4 detected notes)
     const demo = generateDemoSession(48000)
     expect(demo.bpm).toBe(96)
     expect(demo.vocalChannels.length).toBe(1)
     expect(demo.padChannels.length).toBe(2)
     const demoAnalysis = analyzeAudio(demo.vocalChannels, demo.sampleRate)
-    expect(demoAnalysis.voicedSegments.length).toBe(4)
+    expect(demoAnalysis.voicedSegments.length).toBe(1)
+    expect(demoAnalysis.baseNotes?.length).toBe(4)
+    expect(demoAnalysis.baseNotes!.map((n) => Math.round(n.meanSlowMidi))).toEqual([64, 67, 69, 67])
+
+    // Render continuous legato demo under NATURAL (80ms) and HARD (0ms) settings without NaN or clicks
+    for (const cfg of [
+      { strength: 0.65, glideMs: 80, vibratoPreserve: 0.7, addVibratoDepthCents: 25 },
+      { strength: 1.0, glideMs: 0, vibratoPreserve: 0, addVibratoDepthCents: 0 },
+    ]) {
+      const rendered = renderPitchCorrected(demo.vocalChannels, demoAnalysis, {
+        enabled: true,
+        bypassed: false,
+        noteMask: buildScaleMask(0, 'major'),
+        addVibratoRateHz: 5.5,
+        addVibratoOnsetMs: 220,
+        ...cfg,
+      })
+      const out = rendered.channels[0]
+      let peak = 0
+      for (let i = 0; i < out.length; i++) {
+        expect(Number.isFinite(out[i])).toBe(true)
+        const a = Math.abs(out[i])
+        if (a > peak) peak = a
+      }
+      expect(peak).toBeGreaterThan(0.25)
+      expect(peak).toBeLessThan(1.2)
+    }
   })
 
   it('handles integer-adjacent grain radii (r = 225 + 1e-12) without HANN_LUT OOB NaN or dry collapse', () => {

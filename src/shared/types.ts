@@ -11,6 +11,8 @@ export type NoteClass = 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11
 
 export type PitchMode = 'chromatic' | 'scale' | 'custom'
 
+export type PitchPresetId = 'subtle' | 'natural' | 'hard'
+
 export type TimeSignature = '4/4' | '3/4' | '6/8'
 
 export type TrackKind = 'vocal' | 'backing'
@@ -43,7 +45,7 @@ export interface PitchSettings {
   customNotes: boolean[]
   /** 0..1 (default 0.55) */
   strength: number
-  /** 10..300 ms (default 80) */
+  /** 0..300 ms (default 80; 0 = instant hard-tune) */
   glideMs: number
   /** 0..1 natural vibrato preservation (default 0.70) */
   vibratoPreserve: number

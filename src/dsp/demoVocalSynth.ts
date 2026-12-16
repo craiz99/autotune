@@ -1,6 +1,6 @@
 import { clamp, midiToHz } from '../shared/musicTheory'
 
-export type VowelId = 'a' | 'o' | 'i'
+export type VowelId = 'a' | 'o' | 'i' | 'e'
 
 export interface FormantSpec {
   freqHz: number
@@ -22,6 +22,11 @@ export const VOWEL_FORMANTS: Record<VowelId, readonly [FormantSpec, FormantSpec,
     { freqHz: 300, bwHz: 60 },
     { freqHz: 2250, bwHz: 120 },
     { freqHz: 3000, bwHz: 180 },
+  ],
+  e: [
+    { freqHz: 530, bwHz: 80 },
+    { freqHz: 1850, bwHz: 115 },
+    { freqHz: 2650, bwHz: 175 },
   ],
 }
 
@@ -67,6 +72,8 @@ export interface FormantVocalOptions {
   releaseSec?: number
   /** Optional subtle breath air level (default 0) */
   breathLevel?: number
+  /** Optional time-varying phrasing envelope multiplier (default 1) */
+  envelopeAtSec?: (tSec: number) => number
   /** Optional deterministic noise seed */
   seed?: number
 }
@@ -103,6 +110,7 @@ export function synthesizeFormantVocal(options: FormantVocalOptions): Float32Arr
     attackSec = 0.015,
     releaseSec = 0.02,
     breathLevel = 0,
+    envelopeAtSec,
     seed = 0x51a7c3,
   } = options
 
@@ -122,8 +130,8 @@ export function synthesizeFormantVocal(options: FormantVocalOptions): Float32Arr
   const curF = [initialSpecs[0].freqHz, initialSpecs[1].freqHz, initialSpecs[2].freqHz]
   const curBw = [initialSpecs[0].bwHz, initialSpecs[1].bwHz, initialSpecs[2].bwHz]
   const isDynamicVowel = typeof vowel === 'function'
-  const formantUpdateStep = Math.max(1, Math.round(sampleRate * 0.004))
-  const formantSmooth = 1 - Math.exp(-0.004 / 0.035)
+  const formantUpdateStep = Math.max(1, Math.round(sampleRate * 0.001))
+  const formantSmooth = 1 - Math.exp(-0.001 / 0.045)
 
   const nyquistLimit = 0.45 * sampleRate
   const twoPiOverFs = (2 * Math.PI) / sampleRate
@@ -191,6 +199,9 @@ export function synthesizeFormantVocal(options: FormantVocalOptions): Float32Arr
     if (releaseSec > 0 && rem < releaseSec) {
       env *= 0.5 * (1 - Math.cos((Math.PI * Math.max(0, rem)) / releaseSec))
     }
+    if (envelopeAtSec) {
+      env *= Math.max(0, envelopeAtSec(t))
+    }
 
     const sample = y * env
     out[n] = sample
@@ -215,9 +226,15 @@ export interface DemoSessionData {
   bpm: number
 }
 
+function smoothStep01(x: number): number {
+  const t = clamp(x, 0, 1)
+  return t * t * (3 - 2 * t)
+}
+
 /**
- * Generates a musical 4-note C Major demo take (96 BPM) for immediate auditioning:
- * - Lead Vocal: E4 (-28c, /a/) -> G4 (+25c, /o/) -> A4 (-30c, /i/) -> G4 (+18c, /a/ held 1.5s straight)
+ * Generates a musical 4-note continuous legato C Major demo take (96 BPM) for immediate auditioning:
+ * - Lead Vocal: Continuous organic legato phrase with smooth portamento glides and vowel morphing:
+ *   E4 (-28c, /a/) -> G4 (+25c, /o/) -> A4 (-30c, /e/) -> G4 (+22c, /a/ held 1.6s straight)
  * - Backing Pad: Warm detuned stereo C Major -> F Major -> C Major pad
  */
 export function generateDemoSession(sampleRate = 48000): DemoSessionData {
@@ -228,47 +245,67 @@ export function generateDemoSession(sampleRate = 48000): DemoSessionData {
 
   const vocal = new Float32Array(numSamples)
 
-  interface DemoNote {
-    startSec: number
-    durSec: number
-    midi: number
-    driftCents: number
-    vowel: VowelId
-  }
+  // Continuous 4-note legato vocal phrase (0.25s..4.30s = 4.05s) with smooth ~100-110ms portamento glides
+  const phraseStartSec = 0.25
+  const phraseDurSec = 4.05
 
-  // 4-note C Major phrase with subtle ±18..30c pitch drift + 1.5s straight held final note
-  const notes: DemoNote[] = [
-    { startSec: 0.25, durSec: 0.72, midi: 64, driftCents: -28, vowel: 'a' }, // E4
-    { startSec: 1.05, durSec: 0.72, midi: 67, driftCents: +25, vowel: 'o' }, // G4
-    { startSec: 1.85, durSec: 0.72, midi: 69, driftCents: -30, vowel: 'i' }, // A4
-    { startSec: 2.68, durSec: 1.55, midi: 67, driftCents: +22, vowel: 'a' }, // G4 straight held 1.55s
-  ]
+  const p0 = 64 - 0.28 // E4 (-28c)
+  const p1 = 67 + 0.25 // G4 (+25c)
+  const p2 = 69 - 0.3 // A4 (-30c)
+  const p3 = 67 + 0.22 // G4 (+22c, straight held final note for added vibrato showcase)
 
-  for (let i = 0; i < notes.length; i++) {
-    const note = notes[i]
-    const seg = synthesizeFormantVocal({
-      durationSec: note.durSec,
-      sampleRate,
-      f0AtSec: (t) => {
-        // Gentle human pitch drift curve around the off-pitch center
-        const slowDrift =
-          i === 3
-            ? note.driftCents // straight held final note for added vibrato showcase
-            : note.driftCents + 6 * Math.sin(2 * Math.PI * 0.9 * t)
-        return midiToHz(note.midi + slowDrift / 100)
-      },
-      vowel: note.vowel,
-      amplitude: 0.48,
-      attackSec: 0.025,
-      releaseSec: 0.04,
-      breathLevel: 0.012,
-      seed: 0x100 + i * 37,
-    })
+  // Portamento centers & durations (in phrase-relative seconds)
+  const t01 = 0.8
+  const w01 = 0.11
+  const t12 = 1.6
+  const w12 = 0.1
+  const t23 = 2.45
+  const w23 = 0.11
 
-    const offset = Math.round(note.startSec * sampleRate)
-    for (let n = 0; n < seg.length && offset + n < numSamples; n++) {
-      vocal[offset + n] += seg[n]
-    }
+  const phrase = synthesizeFormantVocal({
+    durationSec: phraseDurSec,
+    sampleRate,
+    f0AtSec: (t) => {
+      // Smooth S-curve portamento transitions between note centers
+      const g01 = smoothStep01((t - (t01 - 0.5 * w01)) / w01)
+      const g12 = smoothStep01((t - (t12 - 0.5 * w12)) / w12)
+      const g23 = smoothStep01((t - (t23 - 0.5 * w23)) / w23)
+
+      let midi = p0 + (p1 - p0) * g01 + (p2 - p1) * g12 + (p3 - p2) * g23
+
+      // Subtle organic vocal scoop-in at phrase start (-32c decaying over ~32ms)
+      midi -= 0.32 * Math.exp(-t / 0.032)
+
+      // Gentle human pitch drift on the first 3 notes, tapering smoothly to straight on the final held G4
+      const driftFade = 1 - smoothStep01((t - 2.38) / 0.16)
+      midi += 0.06 * driftFade * Math.sin(2 * Math.PI * 0.9 * t)
+
+      return midiToHz(midi)
+    },
+    vowel: (t) => {
+      if (t < t01) return 'a'
+      if (t < t12) return 'o'
+      if (t < t23) return 'e'
+      return 'a'
+    },
+    envelopeAtSec: (t) => {
+      // Natural breath-supported vocal phrase arch with gentle ~9% articulation softness across glides
+      const arch = 0.93 + 0.09 * Math.sin((Math.PI * t) / phraseDurSec)
+      const dip01 = Math.exp(-Math.pow((t - t01) / 0.055, 2))
+      const dip12 = Math.exp(-Math.pow((t - t12) / 0.05, 2))
+      const dip23 = Math.exp(-Math.pow((t - t23) / 0.055, 2))
+      return arch * (1 - 0.09 * (dip01 + dip12 + dip23))
+    },
+    amplitude: 0.48,
+    attackSec: 0.055,
+    releaseSec: 0.12,
+    breathLevel: 0.012,
+    seed: 0x100,
+  })
+
+  const offset = Math.round(phraseStartSec * sampleRate)
+  for (let n = 0; n < phrase.length && offset + n < numSamples; n++) {
+    vocal[offset + n] = phrase[n]
   }
 
   // Warm stereo C Major -> F Major -> C Major backing pad
