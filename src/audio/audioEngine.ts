@@ -25,6 +25,7 @@ import type {
   Project,
   Track,
 } from '../shared/types'
+import { validateProjectAudio, WEB_ARCHIVE_BYTES } from '../shared/projectAudio'
 import { decodeWav, encodeWav } from '../shared/wavCodec'
 import { createStoreZip, readStoreZip } from '../shared/zipStore'
 import {
@@ -37,6 +38,7 @@ import {
 import { AudioBufferPool } from './audioBufferPool'
 import { MetronomeScheduler } from './metronome'
 import { detectIsIOSDevice, MicInputManager } from './micInputManager'
+import { ExportBuffers } from './exportBuffers'
 import { exportProjectToWav } from './offlineExport'
 import type { PitchWorkerRequest, PitchWorkerResponse } from './pitchWorker'
 import { buildMasterGraph, buildTrackStripGraph } from './trackStrip'
@@ -239,7 +241,6 @@ export class AudioEngine {
   // Store & lifecycle subscriptions
   private unsubscribeStore: (() => void) | null = null
   private unsubscribePower: (() => void) | null = null
-  private lastSyncedDirty = false
   private telemetryRafId: number | null = null
   private previewLeaseActive = false
   private openOperationInFlight = false
@@ -305,26 +306,23 @@ export class AudioEngine {
 
     const gen = ++this.webAutosaveGen
     const projectSnapshot = state.project
+    // Keep this snapshot's audio alive while any earlier writes finish.
+    const sources = new Map(Object.keys(projectSnapshot.assets).map((id) =>
+      [id, this.bufferPool.getDryBuffer(id)] as const,
+    ))
     this.setWebAutosaveStatus('saving')
     try {
-      await this.webSessionStore.save(projectSnapshot, (assetId) =>
-        this.bufferPool.getDryBuffer(assetId),
-      )
+      await this.webSessionStore.save(projectSnapshot, (id) => sources.get(id) ?? null)
       if (gen === this.webAutosaveGen && this.initialized) {
         this.setWebAutosaveStatus('saved')
       }
     } catch (err) {
       if (gen === this.webAutosaveGen && this.initialized) {
         this.setWebAutosaveStatus('error')
-        const isQuota =
-          err instanceof DOMException &&
-          (err.name === 'QuotaExceededError' || err.name === 'NS_ERROR_DOM_QUOTA_REACHED')
-        if (isQuota) {
-          useDawStore.getState().setActiveBanner({
-            type: 'warning',
-            message: 'Browser storage is full — save a .inton archive to back up your session.',
-          })
-        }
+        useDawStore.getState().setActiveBanner({
+          type: 'warning',
+          message: `Autosave failed. ${err instanceof Error ? err.message : ''} Save a .inton archive to back up your session.`,
+        })
       }
     }
   }
@@ -374,6 +372,7 @@ export class AudioEngine {
       this.webSessionRestoring = true
       try {
         const assetIds = Array.from(loadedBuffers.keys())
+        validateProjectAudio(saved.project, loadedBuffers)
         const loaded = useDawStore.getState().loadProject(saved.project, assetIds)
         if (!loaded) return false
         this.resetPitchRenderState()
@@ -391,6 +390,8 @@ export class AudioEngine {
           saved.project.tracks.length > 1 ||
           saved.project.tracks.some((t) => t.clips.length > 0)
         if (hasAudioOrLayers) {
+          // Restored audio may exist only in IndexedDB, with no archive backup.
+          useDawStore.getState().setDirty(true)
           useDawStore.getState().setActiveBanner({
             type: 'info',
             message: 'Restored previous browser session.',
@@ -405,11 +406,38 @@ export class AudioEngine {
     }
   }
 
-  async newProjectAndClearWebSession(): Promise<void> {
+  confirmReplacement: (downloaded?: boolean) => Promise<'save' | 'discard' | 'cancel'> = async () => 'cancel'
+
+  private async replaceSession(action: () => Promise<void>): Promise<void> {
     this.init()
     const state = useDawStore.getState()
-    if (state.isRecording || state.isCountingIn || state.isExportModalOpen) return
+    if (
+      this.openOperationInFlight || this.saving || state.isRecording ||
+      state.isCountingIn || state.isExportModalOpen || this.isStartingRecord
+    ) return
+    this.openOperationInFlight = true
+    try {
+      if (state.isDirty) {
+        const choice = await this.confirmReplacement()
+        if (choice === 'cancel' || state.project !== useDawStore.getState().project) return
+        if (choice === 'save' && !(await this.saveProject(false, true))) return
+      }
+      const current = useDawStore.getState()
+      if (current.isRecording || current.isCountingIn || current.isExportModalOpen) return
+      await action()
+    } catch (err) {
+      state.setActiveBanner({ type: 'error', message: err instanceof Error ? err.message : 'Could not replace session.' })
+    } finally {
+      this.openOperationInFlight = false
+    }
+  }
 
+  newProjectAndClearWebSession(): Promise<void> {
+    return this.replaceSession(() => this.clearSession())
+  }
+
+  private async clearSession(): Promise<void> {
+    const state = useDawStore.getState()
     this.webUserHasMutated = true
     this.webAutosaveGen++
     if (this.webAutosaveTimer !== null) {
@@ -431,8 +459,13 @@ export class AudioEngine {
     if (window.intonApi?.resetActiveProject) {
       await window.intonApi.resetActiveProject().catch(() => undefined)
     } else {
-      await this.webSessionStore.clear().catch(() => undefined)
-      this.setWebAutosaveStatus('idle')
+      try {
+        await this.webSessionStore.clear()
+        this.setWebAutosaveStatus('idle')
+      } catch {
+        this.setWebAutosaveStatus('error')
+        state.setActiveBanner({ type: 'warning', message: 'Could not clear the previous browser session.' })
+      }
     }
   }
 
@@ -488,9 +521,9 @@ export class AudioEngine {
     }
 
     this.unsubscribeStore = useDawStore.subscribe((state, prevState) => {
-      if (state.isDirty !== this.lastSyncedDirty) {
-        this.lastSyncedDirty = state.isDirty
-        void window.intonApi?.setDirtyState(state.isDirty)
+      const recording = state.isRecording || state.isCountingIn
+      if (state.isDirty !== prevState.isDirty || recording !== (prevState.isRecording || prevState.isCountingIn)) {
+        void window.intonApi?.setDirtyState(state.isDirty, recording)
       }
 
       if (state.project !== prevState.project) {
@@ -614,6 +647,7 @@ export class AudioEngine {
         this.handleWorkerMessage(event.data)
       }
       worker.onerror = (err) => {
+        this.exportBuffers?.fail(err.message)
         console.error('[Inton] pitchWorker error:', err.message)
         // Fail-fast: drain all pendingJobs so WAV export never hangs 60s
         for (const pending of this.pendingJobs.values()) {
@@ -1967,7 +2001,7 @@ export class AudioEngine {
   async startRecording(): Promise<void> {
     this.init()
     const store = useDawStore.getState()
-    if (this.isStartingRecord || this.isStoppingRecord || store.isRecording || store.isCountingIn) {
+    if (this.openOperationInFlight || this.isStartingRecord || this.isStoppingRecord || store.isRecording || store.isCountingIn) {
       return
     }
     if (store.lrCompareTrackId !== null) {
@@ -2125,11 +2159,38 @@ export class AudioEngine {
     }
   }
 
+  private stopping: Promise<boolean> | null = null
+
+  private stopAndCommit(): Promise<boolean> {
+    if (!this.stopping) {
+      this.stopping = this.finishRecording().finally(() => { this.stopping = null })
+    }
+    return this.stopping
+  }
+
   async stopRecording(): Promise<void> {
+    await this.stopAndCommit()
+  }
+
+  async saveBeforeClose(): Promise<boolean> {
+    const state = useDawStore.getState()
+    if (this.openOperationInFlight || this.saving) return false
+    if (this.stopping || state.isRecording || state.isCountingIn) {
+      if (!(await this.stopAndCommit())) {
+        state.setActiveBanner({ type: 'warning', message: 'Could not confirm the entire take. Review the recording before closing.' })
+        return false
+      }
+    }
+    return this.saveProject(false)
+  }
+
+  private async finishRecording(): Promise<boolean> {
     this.transportGen++
     const store = useDawStore.getState()
-    if (this.isStoppingRecord || (!store.isRecording && !store.isCountingIn)) return
+    if (!store.isRecording && !store.isCountingIn) return true
     this.isStoppingRecord = true
+    let complete = true
+    let inserted = false
 
     try {
       this.stopAllSources()
@@ -2142,6 +2203,7 @@ export class AudioEngine {
           const timeoutId = setTimeout(() => {
             if (this.stopFlushResolver) {
               this.stopFlushResolver = null
+              complete = false
               resolve()
             }
           }, 400)
@@ -2205,6 +2267,7 @@ export class AudioEngine {
 
           const committed = useDawStore.getState().commitRecordedClip(trackId, assetMeta, clip)
           if (committed) {
+            inserted = true
             this.telemetry.playheadSec = timelineStart + audibleDuration
             useDawStore.getState().setPlayheadSec(this.telemetry.playheadSec)
             this.schedulePitchRendersForProject(true)
@@ -2220,6 +2283,7 @@ export class AudioEngine {
         useDawStore.getState().setRecording(false)
         useDawStore.getState().setCountingIn(false)
       }
+      return complete && (inserted || (store.isCountingIn && totalSamples === 0))
     } finally {
       this.recordedChunks = []
       this.recordedSampleCount = 0
@@ -2528,6 +2592,7 @@ export class AudioEngine {
       }
       pending.resolve()
       this.drainQueuedRender(pending.trackId, pending.assetId)
+      this.exportBuffers?.fail(msg.message, pending.assetId)
       console.error('[Inton] pitchWorker job failed:', msg.message)
       this.notifyPitchUpdateSubscribers()
       return
@@ -2587,6 +2652,7 @@ export class AudioEngine {
           for (let ch = 0; ch < msg.channels.length; ch++) {
             buf.getChannelData(ch).set(msg.channels[ch])
           }
+          this.exportBuffers?.capture(msg.assetId, msg.pitchHash, buf)
           this.bufferPool.setRenderedBuffer(msg.assetId, msg.sampleRate, msg.pitchHash, buf)
           renderedBuffer = buf
         } else {
@@ -2636,35 +2702,28 @@ export class AudioEngine {
     }
   }
 
-  private async ensureAllPitchRenders(): Promise<void> {
-    // Flush any debounced render timers immediately
-    const pendingTrackIds = Array.from(this.trackDebounceTimers.keys())
-    for (const trackId of pendingTrackIds) {
-      const timer = this.trackDebounceTimers.get(trackId)
-      if (timer) clearTimeout(timer)
-      this.trackDebounceTimers.delete(trackId)
-      this.dispatchTrackPitchRender(trackId)
-    }
+  private exportBuffers: ExportBuffers | null = null
 
-    this.schedulePitchRendersForProject(true)
+  private async prepareExportBuffers(project: Project): Promise<ExportBuffers> {
+    if (this.exportBuffers) throw new Error('An export is already preparing audio.')
+    const buffers = new ExportBuffers(project, this.bufferPool)
+    this.exportBuffers = buffers
+    try {
+      // Flush any debounced render timers immediately
+      const pendingTrackIds = Array.from(this.trackDebounceTimers.keys())
+      for (const trackId of pendingTrackIds) {
+        const timer = this.trackDebounceTimers.get(trackId)
+        if (timer) clearTimeout(timer)
+        this.trackDebounceTimers.delete(trackId)
+        this.dispatchTrackPitchRender(trackId)
+      }
 
-    if (
-      this.pendingJobs.size === 0 &&
-      this.queuedRenderKeys.size === 0 &&
-      this.trackDebounceTimers.size === 0
-    ) {
-      return
-    }
+      this.schedulePitchRendersForProject(true)
 
-    // Poll until all in-flight & coalesced jobs resolve (with safety cap)
-    const start = performance.now()
-    while (
-      (this.pendingJobs.size > 0 ||
-        this.queuedRenderKeys.size > 0 ||
-        this.trackDebounceTimers.size > 0) &&
-      performance.now() - start < 60_000
-    ) {
-      await sleep(20)
+      await buffers.wait(() => this.pendingJobs.size > 0 || this.queuedRenderKeys.size > 0)
+      return buffers
+    } finally {
+      this.exportBuffers = null
     }
   }
 
@@ -2887,18 +2946,12 @@ export class AudioEngine {
     }
   }
 
-  async loadDemoSession(): Promise<void> {
-    this.init()
-    if (useDawStore.getState().isRecording || useDawStore.getState().isCountingIn) {
-      await this.stopRecording()
-    } else if (useDawStore.getState().isPlaying) {
-      this.stop()
-    }
-    this.telemetry.isScrubbing = false
-    this.scrubWasPlaying = false
+  loadDemoSession(): Promise<void> {
+    return this.replaceSession(() => this.installDemoSession())
+  }
 
-    await window.intonApi?.resetActiveProject().catch(() => undefined)
-
+  private async installDemoSession(): Promise<void> {
+    const previous = useDawStore.getState().project
     const ctx = await this.ensureAudioContextCreated()
     const demo = generateDemoSession(ctx.sampleRate)
 
@@ -2922,13 +2975,6 @@ export class AudioEngine {
 
     const vocalAssetId = generateId()
     const padAssetId = generateId()
-
-    this.telemetry.isScrubbing = false
-    this.scrubWasPlaying = false
-    this.resetPitchRenderState()
-    this.bufferPool.clearAll()
-    this.bufferPool.setDryBuffer(vocalAssetId, vocalBuffer)
-    this.bufferPool.setDryBuffer(padAssetId, padBuffer)
 
     const vocalTrack = createTrack('vocal', '01 LEAD VOCAL', true)
     vocalTrack.pitch.enabled = true
@@ -3004,7 +3050,17 @@ export class AudioEngine {
       },
     }
 
+    this.checkReplacement(previous)
+    this.stop()
+    this.telemetry.isScrubbing = false
+    this.scrubWasPlaying = false
+    this.resetPitchRenderState()
+    this.bufferPool.clearAll()
+    this.bufferPool.setDryBuffer(vocalAssetId, vocalBuffer)
+    this.bufferPool.setDryBuffer(padAssetId, padBuffer)
+
     useDawStore.getState().loadProject(demoProject, [])
+    await window.intonApi?.resetActiveProject()
     useDawStore.getState().selectClip(vocalTrack.id, vocalClip.id)
     this.telemetry.playheadSec = 0
     this.syncTracksWithStore()
@@ -3069,7 +3125,7 @@ export class AudioEngine {
     return 'downloaded'
   }
 
-  private async saveProjectInBrowser(): Promise<void> {
+  private async saveProjectInBrowser(): Promise<boolean> {
     try {
       const savedProjectRef = useDawStore.getState().project
       const requiredAssetIds = Object.keys(savedProjectRef.assets)
@@ -3089,12 +3145,16 @@ export class AudioEngine {
         entries.set(`assets/${assetId}.wav`, encodeWav(channels, buffer.sampleRate, 32))
       }
 
-      const zipBytes = createStoreZip(entries)
+      const zipBytes = createStoreZip(entries, WEB_ARCHIVE_BYTES)
       const baseName =
         savedProjectRef.name.replace(/[/\\:*?"<>|]/g, '_').trim() || 'Untitled Session'
       const filename = baseName.toLowerCase().endsWith('.inton') ? baseName : `${baseName}.inton`
       const outcome = await this.deliverBrowserFile(zipBytes, filename, 'application/octet-stream')
-      if (outcome === 'canceled') return
+      if (outcome === 'canceled') return false
+      // Anchor downloads expose no completion or cancellation event to the page.
+      if (outcome === 'downloaded' && this.openOperationInFlight) {
+        if (await this.confirmReplacement(true) !== 'save') return false
+      }
 
       const currentState = useDawStore.getState()
       if (currentState.project === savedProjectRef) {
@@ -3102,13 +3162,15 @@ export class AudioEngine {
       }
       currentState.setActiveBanner({
         type: 'info',
-        message: `Saved project archive: ${filename}`,
+        message: outcome === 'shared' ? `Shared ${filename}` : `Download requested for ${filename}`,
       })
+      return currentState.project === savedProjectRef
     } catch (err) {
       useDawStore.getState().setActiveBanner({
         type: 'error',
         message: err instanceof Error ? err.message : 'Failed to save project.',
       })
+      return false
     }
   }
 
@@ -3156,12 +3218,11 @@ export class AudioEngine {
     })
   }
 
-  private async openProjectInBrowser(): Promise<void> {
+  private async openProjectInBrowser(previous: Project): Promise<void> {
     const file = await this.pickFileInBrowser()
     if (!file) return
 
-    const MAX_PROJECT_BYTES = 512 * 1024 * 1024
-    if (file.size > MAX_PROJECT_BYTES) {
+    if (file.size > WEB_ARCHIVE_BYTES) {
       useDawStore.getState().setActiveBanner({
         type: 'error',
         message: 'Project file exceeds the 512 MB browser limit.',
@@ -3180,7 +3241,7 @@ export class AudioEngine {
         throw new Error('Selected file is not a valid .inton project archive.')
       }
 
-      const entryByName = readStoreZip(bytes)
+      const entryByName = readStoreZip(bytes, { maxTotalBytes: WEB_ARCHIVE_BYTES })
       const projectData = entryByName.get('project.json')
       if (!projectData) {
         throw new Error('Invalid .inton archive: missing project.json.')
@@ -3240,6 +3301,8 @@ export class AudioEngine {
         parsed.name = cleanFileName
       }
 
+      this.checkReplacement(previous)
+      validateProjectAudio(parsed, loadedBuffers)
       const loaded = useDawStore.getState().loadProject(parsed, assetIds)
       if (!loaded) {
         throw new Error('Stop recording before opening another project.')
@@ -3264,12 +3327,28 @@ export class AudioEngine {
     }
   }
 
-  async saveProject(saveAs: boolean): Promise<void> {
+  private saving = false
+
+  async saveProject(saveAs: boolean, duringReplacement = false): Promise<boolean> {
+    if (this.saving || (this.openOperationInFlight && !duringReplacement)) return false
+    this.saving = true
+    try {
+      return await this.writeProject(saveAs)
+    } catch (err) {
+      useDawStore.getState().setActiveBanner({
+        type: 'error', message: err instanceof Error ? err.message : 'Failed to save project.',
+      })
+      return false
+    } finally {
+      this.saving = false
+    }
+  }
+
+  private async writeProject(saveAs: boolean): Promise<boolean> {
     this.init()
     const api = window.intonApi
     if (!api) {
-      await this.saveProjectInBrowser()
-      return
+      return this.saveProjectInBrowser()
     }
 
     const savedProjectRef = useDawStore.getState().project
@@ -3282,13 +3361,13 @@ export class AudioEngine {
       requiredAssetIds,
     })
 
-    if (beginRes.canceled) return
+    if (beginRes.canceled) return false
     if (beginRes.error || !beginRes.transferId) {
       useDawStore.getState().setActiveBanner({
         type: 'error',
         message: beginRes.error ?? 'Unable to begin saving project.',
       })
-      return
+      return false
     }
 
     const transferId = beginRes.transferId
@@ -3332,16 +3411,21 @@ export class AudioEngine {
       } else if (commitRes.persistedAssetIds) {
         currentState.setPersistedAssetIds(commitRes.persistedAssetIds)
       }
+      return currentState.project === savedProjectRef
     } catch (err) {
       await api.closeProjectTransfer({ transferId }).catch(() => undefined)
-      useDawStore.getState().setActiveBanner({
-        type: 'error',
-        message: err instanceof Error ? err.message : 'Failed to save project.',
-      })
+      throw err
     }
   }
 
-  private async openProjectFromTransfer(openRes: OpenProjectResult): Promise<void> {
+  private checkReplacement(previous: Project): void {
+    const state = useDawStore.getState()
+    if (state.project !== previous || state.isCountingIn || state.isRecording || state.isExportModalOpen) {
+      throw new Error('The current session changed. Try opening the project again.')
+    }
+  }
+
+  private async openProjectFromTransfer(openRes: OpenProjectResult, previous: Project): Promise<void> {
     const api = window.intonApi
     if (!api) return
     if (openRes.canceled) return
@@ -3430,6 +3514,19 @@ export class AudioEngine {
         parsed.name = openRes.projectName
       }
 
+      this.checkReplacement(previous)
+      validateProjectAudio(parsed, loadedBuffers)
+      const commitRes = await api.commitProjectOpen({ transferId })
+      if (!commitRes.ok) {
+        throw new Error(commitRes.error ?? 'Failed to finalize opened project.')
+      }
+      try {
+        this.checkReplacement(previous)
+      } catch (err) {
+        // A last-moment edit must not be saved to the newly selected file.
+        await api.resetActiveProject()
+        throw err
+      }
       const loaded = useDawStore.getState().loadProject(parsed, Object.keys(assetSizes))
       if (!loaded) {
         throw new Error('Stop recording before opening another project.')
@@ -3446,13 +3543,6 @@ export class AudioEngine {
       this.telemetry.playheadSec = 0
       this.syncTracksWithStore()
       this.schedulePitchRendersForProject(true)
-
-      const commitRes = await api.commitProjectOpen({ transferId })
-      if (!commitRes.ok) {
-        // Prevent Cmd+S from silently overwriting the previously open project file
-        await api.resetActiveProject().catch(() => undefined)
-        throw new Error(commitRes.error ?? 'Failed to finalize opened project.')
-      }
     } catch (err) {
       useDawStore.getState().setActiveBanner({
         type: 'error',
@@ -3463,38 +3553,13 @@ export class AudioEngine {
     }
   }
 
-  async openProject(): Promise<void> {
-    this.init()
-    const api = window.intonApi
-
-    if (this.openOperationInFlight) {
-      useDawStore.getState().setActiveBanner({
-        type: 'warning',
-        message: 'A project open operation is already in progress.',
-      })
-      return
-    }
-
-    this.openOperationInFlight = true
-    try {
-      if (useDawStore.getState().isRecording || useDawStore.getState().isCountingIn) {
-        await this.stopRecording()
-      } else if (useDawStore.getState().isPlaying) {
-        this.stop()
-      }
-      this.telemetry.isScrubbing = false
-      this.scrubWasPlaying = false
-
-      if (!api) {
-        await this.openProjectInBrowser()
-        return
-      }
-
-      const openRes = await api.openProject()
-      await this.openProjectFromTransfer(openRes)
-    } finally {
-      this.openOperationInFlight = false
-    }
+  openProject(): Promise<void> {
+    return this.replaceSession(async () => {
+      const previous = useDawStore.getState().project
+      const api = window.intonApi
+      if (!api) return this.openProjectInBrowser(previous)
+      await this.openProjectFromTransfer(await api.openProject(), previous)
+    })
   }
 
   async handleExternalOpenRequest(req: ExternalOpenRequest): Promise<void> {
@@ -3506,7 +3571,7 @@ export class AudioEngine {
       return
     }
 
-    if (this.openOperationInFlight) {
+    if (this.openOperationInFlight || this.saving || this.isStartingRecord) {
       await api.rejectExternalOpen({ requestId: req.requestId }).catch(() => undefined)
       useDawStore.getState().setActiveBanner({
         type: 'warning',
@@ -3535,8 +3600,17 @@ export class AudioEngine {
 
     this.openOperationInFlight = true
     try {
-      await api.setDirtyState(s.isDirty).catch(() => undefined)
-      const openRes = await api.acceptExternalOpen({ requestId: req.requestId })
+      let previous = s.project
+      await api.setDirtyState(s.isDirty, false)
+      let openRes = await api.acceptExternalOpen({ requestId: req.requestId })
+      if (openRes.saveRequested) {
+        if (previous !== useDawStore.getState().project || !(await this.saveProject(false, true))) {
+          await api.rejectExternalOpen({ requestId: req.requestId })
+          return
+        }
+        previous = useDawStore.getState().project
+        openRes = await api.acceptExternalOpen({ requestId: req.requestId })
+      }
       if (openRes.canceled) return
 
       const afterDialog = useDawStore.getState()
@@ -3557,7 +3631,7 @@ export class AudioEngine {
       this.telemetry.isScrubbing = false
       this.scrubWasPlaying = false
 
-      await this.openProjectFromTransfer(openRes)
+      await this.openProjectFromTransfer(openRes, previous)
     } catch (err) {
       useDawStore.getState().setActiveBanner({
         type: 'error',
@@ -3587,16 +3661,13 @@ export class AudioEngine {
     }
 
     try {
-      // Wait for all pending pitch renders, then snapshot latest project right before rendering
-      await this.ensureAllPitchRenders()
       const exportProject = useDawStore.getState().project
+      const buffers = await this.prepareExportBuffers(exportProject)
 
       const wavBytes = await exportProjectToWav({
         project: exportProject,
         options,
-        ensureAllPitchRenders: async () => undefined,
-        resolveClipBuffer: async (track, clip) =>
-          this.resolvePlaybackBufferForProject(exportProject, track, clip.assetId),
+        resolveClipBuffer: (clip) => buffers.resolve(clip),
       })
 
       if (api && transferId) {

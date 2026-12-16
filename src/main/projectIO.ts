@@ -6,10 +6,10 @@ import { dialog } from 'electron'
 import type { BrowserWindow } from 'electron'
 import { ASSET_ID_REGEX, PROJECT_SCHEMA_VERSION } from '../shared/types'
 import type { ExternalOpenRequest, OpenProjectResult } from '../shared/types'
+import { DESKTOP_ARCHIVE_BYTES as MAX_PROJECT_FILE_BYTES } from '../shared/projectAudio'
 import { createStoreZip, readStoreZip } from '../shared/zipStore'
 
 const MAX_AUDIO_IMPORT_BYTES = 500 * 1024 * 1024 // 500 MB
-const MAX_PROJECT_FILE_BYTES = 1536 * 1024 * 1024 // 1.5 GB
 const MAX_ASSET_BYTES = 500 * 1024 * 1024 // 500 MB
 const MAX_PROJECT_JSON_BYTES = 16 * 1024 * 1024 // 16 MB
 const MAX_REQUIRED_ASSETS = 1024
@@ -205,18 +205,24 @@ export class ProjectIOService {
       return { canceled: true }
     }
     this.acceptingExternalOpen = true
+    let awaitingSave = false
 
     try {
       if (isDirty) {
         const { response } = await dialog.showMessageBox(win, {
           type: 'warning',
-          buttons: ['Discard Changes', 'Cancel'],
+          buttons: ['Discard Changes', 'Cancel', 'Save'],
           defaultId: 1,
           cancelId: 1,
           title: 'Unsaved Changes',
-          message: 'Discard unsaved changes to open this project?',
+          message: 'Save changes before opening this project?',
           detail: `Opening "${pending.filename}" will replace your current session and discard unsaved changes.`,
         })
+        if (response === 2) {
+          // The renderer must save, then retry this same opaque request or reject it.
+          awaitingSave = true
+          return { canceled: true, saveRequested: true }
+        }
         if (response !== 0) {
           return { canceled: true }
         }
@@ -224,7 +230,7 @@ export class ProjectIOService {
 
       return await this.openProjectFromPath(pending.filePath)
     } finally {
-      if (this.pendingExternalOpen?.requestId === requestId) {
+      if (!awaitingSave && this.pendingExternalOpen?.requestId === requestId) {
         this.pendingExternalOpen = null
       }
       this.acceptingExternalOpen = false
@@ -413,10 +419,11 @@ export class ProjectIOService {
           const existingBytes = await fs.readFile(inspectPath)
           const existingEntries = readStoreZip(
             new Uint8Array(existingBytes.buffer, existingBytes.byteOffset, existingBytes.byteLength),
+            { maxTotalBytes: MAX_PROJECT_FILE_BYTES },
           )
           for (const assetId of uniqueAssetIds) {
             const wav = existingEntries.get(`assets/${assetId}.wav`)
-            if (wav && wav.byteLength > 0) {
+            if (wav && wav.byteLength > 0 && wav.byteLength <= MAX_ASSET_BYTES) {
               reusableAssets.set(assetId, wav)
               reusableBytes += wav.byteLength
             }
@@ -533,7 +540,7 @@ export class ProjectIOService {
 
     const tmpPath = `${session.targetPath}.tmp-${crypto.randomBytes(6).toString('hex')}`
     try {
-      const zipBytes = createStoreZip(entries)
+      const zipBytes = createStoreZip(entries, MAX_PROJECT_FILE_BYTES)
       const handle = await fs.open(tmpPath, 'w')
       try {
         await handle.writeFile(zipBytes)
@@ -610,7 +617,7 @@ export class ProjectIOService {
         await handle.close().catch(() => undefined)
       }
 
-      const entries = readStoreZip(new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength))
+      const entries = readStoreZip(raw, { maxTotalBytes: MAX_PROJECT_FILE_BYTES })
 
       const projectJsonBytes = entries.get('project.json')
       if (!projectJsonBytes) {

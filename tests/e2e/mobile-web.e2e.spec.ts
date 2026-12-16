@@ -243,8 +243,23 @@ test('Zero-install Web App on iPhone Portrait (390x844) & Landscape (844x390): l
     await page.screenshot({ path: join(screenshotDir, 'mobile_landscape_pitch.png') })
 
     // 10. Clear web session via NEW / CLEAR and confirm clean reload
+    await page.getByTestId('mobile-tab-tracks').click()
     await page.getByTestId('mobile-btn-project-menu').click()
     await page.getByTestId('btn-new-session').click()
+    await page.getByRole('dialog').getByText('Cancel', { exact: true }).click()
+    await expect(page.getByTestId('timeline-clip')).toHaveCount(3)
+    await page.getByTestId('mobile-btn-project-menu').click()
+    await page.getByTestId('btn-new-session').click()
+    const [archive] = await Promise.all([
+      page.waitForEvent('download'),
+      page.getByRole('dialog').getByText('Save', { exact: true }).click(),
+    ])
+    expect(archive.suggestedFilename()).toMatch(/\.inton$/)
+    await page.getByRole('dialog').getByText('Cancel', { exact: true }).click()
+    await expect(page.getByTestId('timeline-clip')).toHaveCount(3)
+    await page.getByTestId('mobile-btn-project-menu').click()
+    await page.getByTestId('btn-new-session').click()
+    await page.getByRole('dialog').getByText('Discard', { exact: true }).click()
     await expect(page.getByTestId('timeline-clip')).toHaveCount(0)
     await page.reload({ waitUntil: 'networkidle' })
     await page.waitForSelector('[data-testid="inton-app"]', { timeout: 15_000 })

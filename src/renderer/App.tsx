@@ -1,3 +1,4 @@
+import { confirmReplacement } from './utils/confirmReplacement'
 import React, { useCallback, useEffect, useRef, useState } from 'react'
 import { audioEngine } from '../audio/audioEngine'
 import type { MenuAction } from '../shared/types'
@@ -312,6 +313,7 @@ export const App: React.FC = () => {
   // Initialize & dispose AudioEngine once on mount/unmount, then wire Finder .inton open handshake
   useEffect(() => {
     let cancelled = false
+    audioEngine.confirmReplacement = confirmReplacement
     audioEngine.init()
 
     const api = window.intonApi
@@ -350,13 +352,18 @@ export const App: React.FC = () => {
   // Native macOS menu actions via preload IPC
   useEffect(() => {
     const unsub = window.intonApi?.onMenuAction((action: MenuAction) => {
+      if (action === 'save-before-close') {
+        void audioEngine.saveBeforeClose().catch(() => false).then((saved) =>
+          window.intonApi?.finishCloseSave(saved),
+        )
+        return
+      }
+      if (document.querySelector('dialog.replace-session[open]')) return
       const store = useDawStore.getState()
       switch (action) {
         case 'new-project':
           if (store.isRecording || store.isCountingIn || store.isExportModalOpen) return
-          audioEngine.stop()
-          store.newProject()
-          void window.intonApi?.resetActiveProject()
+          void audioEngine.newProjectAndClearWebSession()
           break
         case 'new-vocal-layer':
           if (store.isRecording || store.isCountingIn || store.isExportModalOpen) return

@@ -467,6 +467,31 @@ test('End-to-end Electron fake-mic recording, subtle pitch correction, added vib
       expect(errorCentsFromC5).toBeLessThan(20)
     }
 
+    // A clean saved session still needs a close prompt during a new take.
+    await page.getByTestId('btn-rtz').click()
+    await page.getByTestId('btn-record').click()
+    await page.waitForTimeout(800)
+    const closeOptions = await electronApp.evaluate(({ BrowserWindow, dialog }) => {
+      const buttons: string[] = []
+      dialog.showMessageBox = (async (_win: unknown, options: { buttons?: string[] }) => {
+        buttons.push(...(options.buttons ?? []))
+        return { response: 1, checkboxChecked: false }
+      }) as typeof dialog.showMessageBox
+      BrowserWindow.getAllWindows()[0].close()
+      return buttons
+    })
+    expect(closeOptions).toContain('Stop and Save')
+    const closed = page.waitForEvent('close', { timeout: 10_000 })
+    await electronApp.evaluate(({ BrowserWindow, dialog }) => {
+      dialog.showMessageBox = (async () => ({ response: 2, checkboxChecked: false })) as typeof dialog.showMessageBox
+      BrowserWindow.getAllWindows()[0].close()
+    })
+    await closed
+    const savedOnClose = readStoreZip(new Uint8Array(readFileSync(projectSavePath)))
+    const newAudio = [...savedOnClose.keys()].find((key) => key.endsWith('.wav') && !zipEntries.has(key))
+    expect(newAudio).toBeTruthy()
+    expect(decodeWav(savedOnClose.get(newAudio!)!).channels[0].length).toBeGreaterThan(1000)
+
     // 9. Assert zero runtime console/page errors
     expect(pageErrors).toEqual([])
     expect(consoleErrors).toEqual([])
@@ -481,6 +506,6 @@ test('End-to-end Electron fake-mic recording, subtle pitch correction, added vib
         setTimeout(() => app.exit(0), 1500)
       })
       .catch(() => {})
-    await electronApp.close()
+    if (electronApp.process().exitCode === null) await electronApp.close().catch(() => undefined)
   }
 })

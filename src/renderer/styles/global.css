@@ -385,3 +385,18 @@ button,
 }
 
 
+
+.replace-session {
+  margin: auto;
+  width: min(380px, 94vw);
+  padding: 20px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  color: var(--ink-primary);
+}
+.replace-session::backdrop { background: var(--bg-scrim); }
+.replace-session h2 { font-size: 16px; font-weight: 600; }
+.replace-session p { margin: 10px 0 18px; color: var(--ink-secondary); font-size: 13px; }
+.replace-session form > div { display: flex; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
+.replace-session button { min-height: 38px; padding: 0 12px; }
+.replace-session button[value="discard"] { color: var(--accent-red); }
