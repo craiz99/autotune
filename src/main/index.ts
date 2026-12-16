@@ -65,6 +65,8 @@ const activeCspHeader = isDev && devOrigin ? buildDevCspHeader(devOrigin) : PROD
 const projectIO = new ProjectIOService()
 let mainWindow: BrowserWindow | null = null
 let isDirty = false
+let isRecording = false
+let finishCloseSave: ((saved: boolean) => void) | null = null
 let allowClose = false
 let isQuitting = false
 let isConfirmingClose = false
@@ -284,56 +286,64 @@ function createMainWindow(): BrowserWindow {
 
   // Clean up any in-flight file transfers if the renderer reloads or crashes
   win.webContents.on('render-process-gone', () => {
+    finishCloseSave?.(false)
     rendererReadyForExternalOpen = false
     void projectIO.cleanupAllTransfers()
   })
 
   win.webContents.on('did-start-navigation', (_event, _url, isInPlace, isMainFrame) => {
     if (isMainFrame && !isInPlace) {
+      finishCloseSave?.(false)
       rendererReadyForExternalOpen = false
       void projectIO.cleanupAllTransfers()
     }
   })
 
-  // Confirm before closing if there are unsaved changes
+  async function confirmClose(): Promise<boolean> {
+    const recording = isRecording
+    const { response } = await dialog.showMessageBox(win, {
+      type: 'warning',
+      buttons: recording
+        ? ['Discard Recording', 'Cancel', 'Stop and Save']
+        : ['Discard Changes', 'Cancel', 'Save'],
+      defaultId: 1,
+      cancelId: 1,
+      title: 'Unsaved Changes',
+      message: recording ? 'Stop recording and save before closing?' : 'Save changes before closing?',
+      detail: recording
+        ? 'Discarding will lose this take and any other unsaved edits.'
+        : 'Discarding will lose your unsaved edits.',
+    })
+    if (response === 0) return recording || !isRecording
+    if (response !== 2 || win.isDestroyed()) return false
+    return new Promise<boolean>((resolve) => {
+      finishCloseSave = (saved) => {
+        finishCloseSave = null
+        resolve(saved && !isDirty && !isRecording)
+      }
+      sendMenuAction('save-before-close')
+    })
+  }
+
   win.on('close', (event) => {
-    if (!isDirty || allowClose) {
-      return
-    }
+    if (allowClose) return
+    if (!isConfirmingClose && !isDirty && !isRecording) return
     event.preventDefault()
-    if (isConfirmingClose) {
-      return
-    }
+    if (isConfirmingClose) return
     isConfirmingClose = true
-    void dialog
-      .showMessageBox(win, {
-        type: 'warning',
-        buttons: ['Discard Changes', 'Cancel'],
-        defaultId: 1,
-        cancelId: 1,
-        title: 'Unsaved Changes',
-        message: 'You have unsaved changes in your Inton session.',
-        detail: 'If you close now, your unsaved changes will be lost.',
-      })
-      .then(({ response }) => {
-        if (response === 0) {
-          allowClose = true
-          isDirty = false
-          if (isQuitting) {
-            app.quit()
-          } else if (!win.isDestroyed()) {
-            win.close()
-          }
-        } else {
-          isQuitting = false
-        }
-      })
-      .catch(() => {
+    void confirmClose().then((confirmed) => {
+      if (!confirmed || win.isDestroyed()) {
         isQuitting = false
-      })
-      .finally(() => {
-        isConfirmingClose = false
-      })
+        return
+      }
+      allowClose = true
+      if (isQuitting) app.quit()
+      else win.close()
+    }).catch(() => {
+      isQuitting = false
+    }).finally(() => {
+      isConfirmingClose = false
+    })
   })
 
   win.on('closed', () => {
@@ -341,6 +351,8 @@ function createMainWindow(): BrowserWindow {
       mainWindow = null
       rendererReadyForExternalOpen = false
       isDirty = false
+      isRecording = false
+      finishCloseSave?.(false)
       projectIO.resetActiveProject()
     }
     void projectIO.cleanupAllTransfers()
@@ -412,10 +424,12 @@ if (!gotSingleInstanceLock) {
       devOrigin,
       projectIO,
       getIsDirty: () => isDirty,
-      onDirtyChange: (dirty) => {
+      onCloseSave: (saved) => finishCloseSave?.(saved),
+      onDirtyChange: (dirty, recording) => {
+        isRecording = recording
         isDirty = dirty
         if (mainWindow && !mainWindow.isDestroyed() && process.platform === 'darwin') {
-          mainWindow.setDocumentEdited(dirty)
+          mainWindow.setDocumentEdited(dirty || recording)
         }
       },
       onActiveProjectPathChange: (filePath) => {

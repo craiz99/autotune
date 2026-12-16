@@ -118,28 +118,46 @@ function isValidStoredProject(project: unknown): project is Project {
 export function createIndexedDbSessionStore(
   idbOverride?: IDBFactory | null,
 ): WebSessionStorageAdapter {
-  return {
+  // Order writes and clears even when an earlier transaction rejects.
+  let tail = Promise.resolve()
+  function enqueue(operation: () => Promise<void>) {
+    const result = tail.then(operation)
+    tail = result.catch(() => undefined)
+    return result
+  }
+
+  const storage: WebSessionStorageAdapter = {
     async save(project, getDryBuffer): Promise<void> {
       const idb = resolveIndexedDb(idbOverride)
-      if (!idb) return
+      if (!idb) throw new Error('Browser storage is unavailable.')
 
       const requiredAssetIds = Object.keys(project.assets)
+      for (const track of project.tracks) {
+        for (const clip of track.clips) {
+          if (!Object.hasOwn(project.assets, clip.assetId)) {
+            throw new Error(`Missing audio metadata for ${clip.name}.`)
+          }
+        }
+      }
       const db = await openSessionDb(idb)
       try {
-        // First read existing asset keys so we only copy/write newly added audio assets
-        const readTx = db.transaction(ASSETS_STORE, 'readonly')
-        const existingKeysRaw = await idbRequest(readTx.objectStore(ASSETS_STORE).getAllKeys())
+        // One transaction keeps the diff valid even if another tab also saves.
+        const writeTx = db.transaction([META_STORE, ASSETS_STORE], 'readwrite')
+        const assetsStore = writeTx.objectStore(ASSETS_STORE)
+        const metaStore = writeTx.objectStore(META_STORE)
+        const existingKeysRaw = await idbRequest(assetsStore.getAllKeys())
         const existingKeys = new Set<string>(existingKeysRaw.map((k) => String(k)))
 
-        // Prepare binary payloads outside the write transaction so IDB doesn't auto-commit early
+        // Validate and prepare synchronously before issuing any mutations.
         const newAssetRecords: StoredAssetRecord[] = []
         for (const assetId of requiredAssetIds) {
           if (existingKeys.has(assetId)) continue
           const buf = getDryBuffer(assetId)
-          if (!buf) continue
+          if (!buf || buf.numberOfChannels < 1) throw new Error(`Missing audio for asset ${assetId}.`)
           const channels: ArrayBuffer[] = []
           for (let ch = 0; ch < buf.numberOfChannels; ch++) {
             const view = buf.getChannelData(ch)
+            if (!view.length) throw new Error(`Empty audio for asset ${assetId}.`)
             const copy = new Float32Array(view.length)
             copy.set(view)
             channels.push(copy.buffer)
@@ -160,25 +178,20 @@ export function createIndexedDbSessionStore(
           }
         }
 
-        const writeTx = db.transaction([META_STORE, ASSETS_STORE], 'readwrite')
-        const assetsStore = writeTx.objectStore(ASSETS_STORE)
-        const metaStore = writeTx.objectStore(META_STORE)
-
-        for (const record of newAssetRecords) {
-          assetsStore.put(record)
-        }
-        for (const key of obsoleteKeys) {
-          assetsStore.delete(key)
-        }
-
         const metaRecord: StoredMetaRecord = {
           key: ACTIVE_SESSION_KEY,
           schemaVersion: PROJECT_SCHEMA_VERSION,
           savedAt: Date.now(),
           project: structuredClone(project),
         }
-        metaStore.put(metaRecord)
-
+        try {
+          for (const record of newAssetRecords) assetsStore.put(record)
+          for (const key of obsoleteKeys) assetsStore.delete(key)
+          metaStore.put(metaRecord)
+        } catch (error) {
+          writeTx.abort()
+          throw error
+        }
         await waitTransaction(writeTx)
       } finally {
         db.close()
@@ -234,7 +247,7 @@ export function createIndexedDbSessionStore(
 
     async clear(): Promise<void> {
       const idb = resolveIndexedDb(idbOverride)
-      if (!idb) return
+      if (!idb) throw new Error('Browser storage is unavailable.')
 
       const db = await openSessionDb(idb)
       try {
@@ -245,6 +258,14 @@ export function createIndexedDbSessionStore(
       } finally {
         db.close()
       }
+    },
+  }
+  return {
+    save: (project, lookup) => enqueue(() => storage.save(project, lookup)),
+    clear: () => enqueue(() => storage.clear()),
+    load: async () => {
+      await tail
+      return storage.load()
     },
   }
 }

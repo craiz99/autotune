@@ -204,3 +204,10 @@ describe('zipStore', () => {
     expect(readStoreZip(archive, { maxTotalBytes: 200 }).size).toBe(2)
   })
 })
+
+it('applies the archive cap to the entire ZIP including both directories and filenames', () => {
+  const entries = new Map([['project.json', new Uint8Array(100)]])
+  const size = createStoreZip(entries).length
+  expect(() => createStoreZip(entries, size - 1)).toThrow(/limit/)
+  expect(readStoreZip(createStoreZip(entries, size), { maxTotalBytes: size })).toEqual(entries)
+})

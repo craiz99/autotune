@@ -65,7 +65,7 @@ interface PreparedEntry {
 /**
  * Create an uncompressed (STORE, method=0) ZIP archive from a Map of entry paths to bytes.
  */
-export function createStoreZip(entries: Map<string, Uint8Array>): Uint8Array {
+export function createStoreZip(entries: Map<string, Uint8Array>, maxBytes = MAX_ZIP32_SIZE): Uint8Array {
   const prepared: PreparedEntry[] = []
   let localSectionSize = 0
   let centralDirSize = 0
@@ -107,6 +107,9 @@ export function createStoreZip(entries: Map<string, Uint8Array>): Uint8Array {
   }
 
   const totalSize = localSectionSize + centralDirSize + 22
+  if (totalSize > maxBytes) {
+    throw new Error(`Project archive exceeds the ${maxBytes / 1024 / 1024} MiB size limit.`)
+  }
   const out = new Uint8Array(totalSize)
   const view = new DataView(out.buffer, out.byteOffset, out.byteLength)
 

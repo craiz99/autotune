@@ -252,6 +252,19 @@ describe('ProjectIOService two-phase open & external open handshake', () => {
     expect(service.getActiveProjectPath()).toBe(await fs.realpath(secondIntonPath))
   })
 
+  it('keeps the Finder request pending only until save completes or is canceled', async () => {
+    const service = new ProjectIOService()
+    const request = service.queueExternalOpen(firstIntonPath)
+    showMessageBoxMock.mockResolvedValueOnce({ response: 2 })
+    const result = await service.acceptExternalOpen(fakeWin, request.requestId, true)
+    expect(result.saveRequested).toBe(true)
+    expect(service.peekPendingExternalOpen()).toEqual(request)
+    expect(service.getActiveProjectPath()).toBeNull()
+    const opened = await service.acceptExternalOpen(fakeWin, request.requestId, false)
+    expect(opened.transferId).toBeTruthy()
+    expect(service.peekPendingExternalOpen()).toBeNull()
+  })
+
   it('serializes acceptExternalOpen so concurrent requests never stack dirty confirmation dialogs', async () => {
     const service = new ProjectIOService()
     const req1 = service.queueExternalOpen(firstIntonPath)

@@ -14,7 +14,8 @@ export interface IpcHandlerOptions {
   devOrigin: string | null
   projectIO: ProjectIOService
   getIsDirty: () => boolean
-  onDirtyChange: (dirty: boolean) => void
+  onDirtyChange: (dirty: boolean, recording: boolean) => void
+  onCloseSave: (saved: boolean) => void
   onActiveProjectPathChange: (filePath: string | null) => void
   onRendererReadyForExternalOpen: () => void
 }
@@ -40,6 +41,7 @@ export const IPC_CHANNELS = {
   writeExportWavChunk: 'inton:writeExportWavChunk',
   commitExportWav: 'inton:commitExportWav',
   setDirtyState: 'inton:setDirtyState',
+  finishCloseSave: 'inton:finishCloseSave',
   externalOpenRequest: 'inton:externalOpenRequest',
 } as const
 
@@ -64,6 +66,7 @@ const INVOKE_CHANNELS = [
   IPC_CHANNELS.writeExportWavChunk,
   IPC_CHANNELS.commitExportWav,
   IPC_CHANNELS.setDirtyState,
+  IPC_CHANNELS.finishCloseSave,
 ] as const
 
 const MAX_PROJECT_JSON_CHARS = 16 * 1024 * 1024 // 16M chars
@@ -328,8 +331,13 @@ export function registerIpcHandlers(options: IpcHandlerOptions): void {
     return projectIO.commitExportWav(req)
   })
 
-  ipcMain.handle(IPC_CHANNELS.setDirtyState, (event, dirty: unknown) => {
+  ipcMain.handle(IPC_CHANNELS.finishCloseSave, (event, saved: unknown) => {
     assertTrustedSender(event)
-    onDirtyChange(assertBoolean(dirty, 'dirty'))
+    options.onCloseSave(assertBoolean(saved, 'saved'))
+  })
+
+  ipcMain.handle(IPC_CHANNELS.setDirtyState, (event, dirty: unknown, recording: unknown) => {
+    assertTrustedSender(event)
+    onDirtyChange(assertBoolean(dirty, 'dirty'), assertBoolean(recording, 'recording'))
   })
 }

@@ -1,5 +1,6 @@
 import { generateRoomIR } from '../dsp/impulseResponse'
-import type { Clip, ExportWavOptions, Project, Track } from '../shared/types'
+import type { Clip, ExportWavOptions, Project } from '../shared/types'
+import { validateClipAudio } from '../shared/projectAudio'
 import { encodeWav } from '../shared/wavCodec'
 import { isTrackAudible } from '../store/dawStore'
 import { buildMasterGraph, buildTrackStripGraph, dbToLinear } from './trackStrip'
@@ -10,8 +11,7 @@ const EDGE_FADE_SEC = 0.005
 export interface OfflineExportParams {
   project: Project
   options: ExportWavOptions
-  ensureAllPitchRenders: () => Promise<void>
-  resolveClipBuffer: (track: Track, clip: Clip) => Promise<AudioBuffer | null>
+  resolveClipBuffer: (clip: Clip) => AudioBuffer
 }
 
 function createRoomIrBuffer(ctx: BaseAudioContext, sampleRate: number): AudioBuffer {
@@ -29,10 +29,7 @@ function createRoomIrBuffer(ctx: BaseAudioContext, sampleRate: number): AudioBuf
  * and encoding to 16-bit or 24-bit stereo WAV.
  */
 export async function exportProjectToWav(params: OfflineExportParams): Promise<Uint8Array> {
-  const { project, options, ensureAllPitchRenders, resolveClipBuffer } = params
-
-  // Wait for any in-flight pitch worker renders to finish before bouncing
-  await ensureAllPitchRenders()
+  const { project, options, resolveClipBuffer } = params
 
   const audibleTracks = project.tracks.filter(
     (track) => isTrackAudible(project.tracks, track) && track.clips.length > 0,
@@ -82,8 +79,8 @@ export async function exportProjectToWav(params: OfflineExportParams): Promise<U
     strip.output.connect(master.input)
 
     for (const clip of track.clips) {
-      const buffer = await resolveClipBuffer(track, clip)
-      if (!buffer) continue
+      const buffer = resolveClipBuffer(clip)
+      validateClipAudio(track, clip, buffer?.duration)
 
       const src = offlineCtx.createBufferSource()
       src.buffer = buffer
@@ -92,7 +89,6 @@ export async function exportProjectToWav(params: OfflineExportParams): Promise<U
       const start = Math.max(0, Number.isFinite(clip.timelineStart) ? clip.timelineStart : 0)
       const trimStart = Math.max(0, Number.isFinite(clip.trimStart) ? clip.trimStart : 0)
       const duration = Math.max(0, Math.min(clip.duration, buffer.duration - trimStart))
-      if (duration <= 0) continue
 
       const fade = Math.min(EDGE_FADE_SEC, duration * 0.25)
       clipGain.gain.setValueAtTime(0, start)

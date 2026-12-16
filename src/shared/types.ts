@@ -254,6 +254,7 @@ export type MenuAction =
   | 'open-project'
   | 'save-project'
   | 'save-project-as'
+  | 'save-before-close'
   | 'import-audio'
   | 'export-wav'
   | 'load-demo'
@@ -266,6 +267,7 @@ export interface ExternalOpenRequest {
 }
 
 export interface OpenProjectResult {
+  saveRequested?: boolean
   canceled: boolean
   transferId?: string
   projectJson?: string
@@ -321,7 +323,8 @@ export interface IntonApi {
   }>
   writeExportWavChunk(req: { transferId: string; data: Uint8Array }): Promise<{ ok: boolean; error?: string }>
   commitExportWav(req: { transferId: string }): Promise<{ ok: boolean; savedName?: string; error?: string }>
-  setDirtyState(dirty: boolean): Promise<void>
+  setDirtyState(dirty: boolean, recording: boolean): Promise<void>
+  finishCloseSave(saved: boolean): Promise<void>
   onMenuAction(cb: (action: MenuAction) => void): () => void
   onPowerEvent(cb: (event: 'suspend' | 'resume') => void): () => void
   onExternalOpenRequest(cb: (req: ExternalOpenRequest) => void): () => void

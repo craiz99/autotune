@@ -245,7 +245,26 @@ describe('webSessionStore (IndexedDB browser autosave)', () => {
     expect(await store.load()).toBeNull()
   })
 
-  it('clears both meta and assets stores and no-ops cleanly when IndexedDB is unavailable', async () => {
+  it('preserves the last recoverable session when a required buffer is missing', async () => {
+    const { idb } = createMemoryIdbFactory()
+    const store = createIndexedDbSessionStore(idb)
+    await store.save(makeSampleProject(['original']), () => ({
+      sampleRate: 48000, numberOfChannels: 1, getChannelData: () => new Float32Array([1]),
+    }))
+    await expect(store.save(makeSampleProject(['lost']), () => null)).rejects.toThrow(/missing/i)
+    expect((await store.load())?.assets.has('original')).toBe(true)
+  })
+
+  it('orders overlapping writes and clears, even after a failed save', async () => {
+    const store = createIndexedDbSessionStore(createMemoryIdbFactory().idb)
+    const save = () => store.save(makeSampleProject([]), () => null)
+    await Promise.all([save(), store.clear()])
+    expect(await store.load()).toBeNull()
+    await Promise.all([store.clear(), save()])
+    expect((await store.load())?.project.id).toBe('proj-1')
+  })
+
+  it('clears both stores and reports unavailable storage', async () => {
     const { idb } = createMemoryIdbFactory()
     const store = createIndexedDbSessionStore(idb)
     await store.save(makeSampleProject(['asset-a']), () => ({
@@ -257,9 +276,9 @@ describe('webSessionStore (IndexedDB browser autosave)', () => {
     expect(await store.load()).toBeNull()
 
     const noIdbStore = createIndexedDbSessionStore(null)
-    await expect(noIdbStore.save(makeSampleProject([]), () => null)).resolves.toBeUndefined()
+    await expect(noIdbStore.save(makeSampleProject([]), () => null)).rejects.toThrow(/unavailable/)
     await expect(noIdbStore.load()).resolves.toBeNull()
-    await expect(noIdbStore.clear()).resolves.toBeUndefined()
+    await expect(noIdbStore.clear()).rejects.toThrow(/unavailable/)
   })
 })
 

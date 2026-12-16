@@ -90,8 +90,12 @@ const intonApi: IntonApi = {
     return ipcRenderer.invoke('inton:commitExportWav', req)
   },
 
-  setDirtyState(dirty) {
-    return ipcRenderer.invoke('inton:setDirtyState', dirty)
+  setDirtyState(dirty, recording) {
+    return ipcRenderer.invoke('inton:setDirtyState', dirty, recording)
+  },
+
+  finishCloseSave(saved) {
+    return ipcRenderer.invoke('inton:finishCloseSave', saved)
   },
 
   onMenuAction(cb: (action: MenuAction) => void) {
