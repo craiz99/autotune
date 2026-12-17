@@ -4,7 +4,6 @@ import { NOTE_NAMES, SCALE_DEFINITIONS } from '../../shared/musicTheory'
 import type { MicDiagnosticsState, NoteClass, ScaleId, TimeSignature } from '../../shared/types'
 import { useDawStore } from '../../store/dawStore'
 import { MicPopover } from './MicPopover'
-import { importAudioFromDialog, importAudioFromFile } from '../utils/importAudio'
 
 export interface TopBarProps {
   timecodeRef: React.MutableRefObject<HTMLSpanElement | null>
@@ -30,13 +29,13 @@ export const TopBar: React.FC<TopBarProps> = ({ timecodeRef, micMeterElsRef }) =
   const setProjectScale = useDawStore((s) => s.setProjectScale)
   const setMetronomeEnabled = useDawStore((s) => s.setMetronomeEnabled)
   const setCountInEnabled = useDawStore((s) => s.setCountInEnabled)
+  const setImportModalOpen = useDawStore((s) => s.setImportModalOpen)
   const setExportModalOpen = useDawStore((s) => s.setExportModalOpen)
   const setMicPopoverOpen = useDawStore((s) => s.setMicPopoverOpen)
 
   const [bpmDraft, setBpmDraft] = useState(String(bpm))
   const [micDiag, setMicDiag] = useState<MicDiagnosticsState>(() => audioEngine.getMicDiagnostics())
   const micBtnRef = useRef<HTMLButtonElement | null>(null)
-  const fileInputRef = useRef<HTMLInputElement | null>(null)
 
   useEffect(() => {
     setBpmDraft(String(bpm))
@@ -94,15 +93,10 @@ export const TopBar: React.FC<TopBarProps> = ({ timecodeRef, micMeterElsRef }) =
     }
   }
 
-  const handleImportClick = async (e: React.MouseEvent<HTMLButtonElement>) => {
+  const handleImportClick = (e: React.MouseEvent<HTMLButtonElement>) => {
     e.currentTarget.blur()
-    await importAudioFromDialog(fileInputRef)
-  }
-
-  const handleFallbackFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0]
-    e.target.value = ''
-    await importAudioFromFile(file)
+    if (isRecording || isCountingIn) return
+    setImportModalOpen(true)
   }
 
   const isBusyRecording = isRecording || isCountingIn
@@ -473,21 +467,13 @@ export const TopBar: React.FC<TopBarProps> = ({ timecodeRef, micMeterElsRef }) =
           type="button"
           data-testid="btn-import"
           disabled={isBusyRecording}
-          title="Import audio file (WAV, MP3, M4A, AIFF, FLAC)"
-          onClick={(e) => void handleImportClick(e)}
+          title="Import audio or stems (MP3, WAV, M4A, AIFF, FLAC)"
+          onClick={handleImportClick}
           className="sw-btn"
           style={{ padding: '0 8px' }}
         >
           IMPORT
         </button>
-
-        <input
-          ref={fileInputRef}
-          type="file"
-          accept="audio/*,.wav,.mp3,.m4a,.aif,.aiff,.flac,.ogg"
-          className="hidden"
-          onChange={(e) => void handleFallbackFileChange(e)}
-        />
 
         <button
           type="button"
@@ -530,6 +516,7 @@ export const TopBar: React.FC<TopBarProps> = ({ timecodeRef, micMeterElsRef }) =
           type="button"
           data-testid="btn-export"
           disabled={isBusyRecording}
+          title="Export stereo WAV or MP3 (Cmd/Ctrl+E)"
           onClick={(e) => {
             e.currentTarget.blur()
             setExportModalOpen(true)
@@ -537,7 +524,7 @@ export const TopBar: React.FC<TopBarProps> = ({ timecodeRef, micMeterElsRef }) =
           className="sw-btn sw-btn--primary"
           style={{ padding: '0 8px' }}
         >
-          EXPORT WAV
+          EXPORT
         </button>
       </div>
 

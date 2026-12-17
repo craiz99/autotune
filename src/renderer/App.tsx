@@ -4,6 +4,7 @@ import { audioEngine } from '../audio/audioEngine'
 import type { MenuAction } from '../shared/types'
 import { useDawStore } from '../store/dawStore'
 import { ExportModal } from './components/ExportModal'
+import { ImportStemsModal } from './components/ImportStemsModal'
 import { InspectorPanel } from './components/InspectorPanel'
 import { MobileProjectSheet } from './components/MobileProjectSheet'
 import { MobileTopBar } from './components/MobileTopBar'
@@ -20,7 +21,7 @@ import { Timeline, TIMELINE_LEAD_IN_PX } from './components/Timeline'
 import { ToneStrip } from './components/ToneStrip'
 import { TopBar } from './components/TopBar'
 import { useViewportMode, type MobileWorkspaceTab } from './hooks/useViewportMode'
-import { importAudioFromDialog } from './utils/importAudio'
+import { importAudioFromFiles } from './utils/importAudio'
 
 const DEFAULT_MOBILE_PITCH_VIEWPORT: PitchViewportState = {
   timeZoom: 1,
@@ -29,7 +30,6 @@ const DEFAULT_MOBILE_PITCH_VIEWPORT: PitchViewportState = {
   pitchCenterMidi: null,
 }
 
-const MAX_DROP_FILE_BYTES = 500 * 1024 * 1024
 const TEXT_READOUT_INTERVAL_MS = 66 // ~15 Hz throttle for DOM text updates
 const BOUNDARY_EPS = 1e-4
 
@@ -360,37 +360,38 @@ export const App: React.FC = () => {
       }
       if (document.querySelector('dialog.replace-session[open]')) return
       const store = useDawStore.getState()
+      const modalOpen = store.isExportModalOpen || store.isImportModalOpen
       switch (action) {
         case 'new-project':
-          if (store.isRecording || store.isCountingIn || store.isExportModalOpen) return
+          if (store.isRecording || store.isCountingIn || modalOpen) return
           void audioEngine.newProjectAndClearWebSession()
           break
         case 'new-vocal-layer':
-          if (store.isRecording || store.isCountingIn || store.isExportModalOpen) return
+          if (store.isRecording || store.isCountingIn || modalOpen) return
           store.addTrack('vocal', undefined, { autoArm: true })
           break
         case 'open-project':
-          if (store.isRecording || store.isCountingIn || store.isExportModalOpen) return
+          if (store.isRecording || store.isCountingIn || modalOpen) return
           void audioEngine.openProject()
           break
         case 'save-project':
-          if (store.isRecording || store.isCountingIn || store.isExportModalOpen) return
+          if (store.isRecording || store.isCountingIn || modalOpen) return
           void audioEngine.saveProject(false)
           break
         case 'save-project-as':
-          if (store.isRecording || store.isCountingIn || store.isExportModalOpen) return
+          if (store.isRecording || store.isCountingIn || modalOpen) return
           void audioEngine.saveProject(true)
           break
         case 'import-audio':
-          if (store.isRecording || store.isCountingIn || store.isExportModalOpen) return
-          void importAudioFromDialog()
+          if (store.isRecording || store.isCountingIn || modalOpen) return
+          store.setImportModalOpen(true)
           break
         case 'export-wav':
-          if (store.isRecording || store.isCountingIn || store.isExportModalOpen) return
+          if (store.isRecording || store.isCountingIn || modalOpen) return
           store.setExportModalOpen(true)
           break
         case 'load-demo':
-          if (store.isRecording || store.isCountingIn || store.isExportModalOpen) return
+          if (store.isRecording || store.isCountingIn || modalOpen) return
           void audioEngine.loadDemoSession()
           break
         case 'undo':
@@ -398,7 +399,7 @@ export const App: React.FC = () => {
             document.execCommand('undo')
             return
           }
-          if (store.isExportModalOpen || store.isCountingIn || store.isRecording) return
+          if (modalOpen || store.isCountingIn || store.isRecording) return
           store.undo()
           break
         case 'redo':
@@ -406,7 +407,7 @@ export const App: React.FC = () => {
             document.execCommand('redo')
             return
           }
-          if (store.isExportModalOpen || store.isCountingIn || store.isRecording) return
+          if (modalOpen || store.isCountingIn || store.isRecording) return
           store.redo()
           break
       }
@@ -422,11 +423,12 @@ export const App: React.FC = () => {
       const mod = e.metaKey || e.ctrlKey
       const key = e.key.toLowerCase()
       const store = useDawStore.getState()
+      const modalOpen = store.isExportModalOpen || store.isImportModalOpen
 
       // Cmd/Ctrl+S works anywhere
       if (mod && key === 's') {
         e.preventDefault()
-        if (!store.isRecording && !store.isCountingIn && !store.isExportModalOpen) {
+        if (!store.isRecording && !store.isCountingIn && !modalOpen) {
           void audioEngine.saveProject(e.shiftKey)
         }
         return
@@ -435,7 +437,16 @@ export const App: React.FC = () => {
       if (isEditableTarget(e.target)) return
 
       // Skip transport, clip & undo shortcuts while modal dialog is open
-      if (store.isExportModalOpen) return
+      if (modalOpen) return
+
+      // Browser-only fallback for Cmd/Ctrl+I (Electron uses native menu IPC)
+      if (!window.intonApi && mod && !e.shiftKey && key === 'i') {
+        e.preventDefault()
+        if (!store.isRecording && !store.isCountingIn) {
+          store.setImportModalOpen(true)
+        }
+        return
+      }
 
       // Browser-only fallback for Shift+Cmd/Ctrl+N (Electron uses native menu IPC)
       if (!window.intonApi && mod && e.shiftKey && key === 'n') {
@@ -531,7 +542,7 @@ export const App: React.FC = () => {
     const onDragEnter = (e: DragEvent) => {
       e.preventDefault()
       dragDepth++
-      if (e.dataTransfer?.types.includes('Files')) {
+      if (e.dataTransfer?.types.includes('Files') && !useDawStore.getState().isImportModalOpen) {
         setIsDragOver(true)
       }
     }
@@ -557,30 +568,11 @@ export const App: React.FC = () => {
       setIsDragOver(false)
 
       const store = useDawStore.getState()
-      if (store.isRecording || store.isCountingIn) return
+      if (store.isRecording || store.isCountingIn || store.isImportModalOpen) return
       const files = Array.from(e.dataTransfer?.files ?? [])
       if (files.length === 0) return
 
-      void (async () => {
-        for (const file of files) {
-          if (file.size > MAX_DROP_FILE_BYTES) {
-            store.setActiveBanner({
-              type: 'error',
-              message: `${file.name} exceeds the 500 MB import limit.`,
-            })
-            continue
-          }
-          try {
-            const buf = await file.arrayBuffer()
-            await audioEngine.importAudioBuffer(file.name, buf)
-          } catch (err) {
-            store.setActiveBanner({
-              type: 'error',
-              message: `Could not import ${file.name}: ${err instanceof Error ? err.message : String(err)}`,
-            })
-          }
-        }
-      })()
+      void importAudioFromFiles(files)
     }
 
     window.addEventListener('dragenter', onDragEnter)
@@ -798,6 +790,7 @@ export const App: React.FC = () => {
         </>
       )}
 
+      <ImportStemsModal />
       <ExportModal />
 
       {isDragOver && (
@@ -809,9 +802,9 @@ export const App: React.FC = () => {
               borderColor: 'var(--ink-primary)',
             }}
           >
-            <div className="sw-section-label mb-1">DROP AUDIO TO IMPORT</div>
+            <div className="sw-section-label mb-1">DROP AUDIO OR STEMS TO IMPORT</div>
             <div style={{ fontSize: '11px', color: 'var(--ink-secondary)' }}>
-              WAV · MP3 · M4A · AIFF · FLAC — creates a new backing track
+              MP3 · WAV · M4A · AIFF · FLAC — auto-detects vocal &amp; backing tracks
             </div>
           </div>
         </div>

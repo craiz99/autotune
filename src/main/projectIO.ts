@@ -5,11 +5,18 @@ import path from 'node:path'
 import { dialog } from 'electron'
 import type { BrowserWindow } from 'electron'
 import { ASSET_ID_REGEX, PROJECT_SCHEMA_VERSION } from '../shared/types'
-import type { ExternalOpenRequest, OpenProjectResult } from '../shared/types'
+import type {
+  ExportFormat,
+  ExternalOpenRequest,
+  ImportedAudioFilePayload,
+  OpenProjectResult,
+} from '../shared/types'
 import { DESKTOP_ARCHIVE_BYTES as MAX_PROJECT_FILE_BYTES } from '../shared/projectAudio'
 import { createStoreZip, readStoreZip } from '../shared/zipStore'
 
-const MAX_AUDIO_IMPORT_BYTES = 500 * 1024 * 1024 // 500 MB
+const MAX_AUDIO_IMPORT_BYTES = 500 * 1024 * 1024 // 500 MB per file
+const MAX_AUDIO_IMPORT_BATCH_FILES = 16
+const MAX_AUDIO_IMPORT_BATCH_BYTES = 1024 * 1024 * 1024 // 1 GB total batch
 const MAX_ASSET_BYTES = 500 * 1024 * 1024 // 500 MB
 const MAX_PROJECT_JSON_BYTES = 16 * 1024 * 1024 // 16 MB
 const MAX_REQUIRED_ASSETS = 1024
@@ -270,14 +277,19 @@ export class ProjectIOService {
     )
   }
 
-  async openAudioFileDialog(
-    win: BrowserWindow,
-  ): Promise<{ canceled: boolean; name?: string; data?: ArrayBuffer; error?: string }> {
+  async openAudioFileDialog(win: BrowserWindow): Promise<{
+    canceled: boolean
+    files?: ImportedAudioFilePayload[]
+    name?: string
+    data?: ArrayBuffer
+    warning?: string
+    error?: string
+  }> {
     const result = await dialog.showOpenDialog(win, {
-      title: 'Import Audio File',
-      properties: ['openFile'],
+      title: 'Import Audio / Stems',
+      properties: ['openFile', 'multiSelections'],
       filters: [
-        { name: 'Audio Files', extensions: ['wav', 'mp3', 'm4a', 'flac', 'ogg'] },
+        { name: 'Audio Files', extensions: ['wav', 'mp3', 'm4a', 'aif', 'aiff', 'flac', 'ogg'] },
       ],
     })
 
@@ -285,28 +297,56 @@ export class ProjectIOService {
       return { canceled: true }
     }
 
-    const filePath = result.filePaths[0]
-    try {
-      const stat = await fs.stat(filePath)
-      if (!stat.isFile()) {
-        return { canceled: false, error: 'Selected path is not a regular file.' }
-      }
-      if (stat.size > MAX_AUDIO_IMPORT_BYTES) {
-        return { canceled: false, error: 'Audio file exceeds the 500 MB maximum size limit.' }
-      }
+    const selectedPaths = result.filePaths.slice(0, MAX_AUDIO_IMPORT_BATCH_FILES)
+    const skipped: string[] = []
+    if (result.filePaths.length > MAX_AUDIO_IMPORT_BATCH_FILES) {
+      skipped.push(
+        `Only the first ${MAX_AUDIO_IMPORT_BATCH_FILES} files were read (${result.filePaths.length} selected).`,
+      )
+    }
 
-      const buf = await fs.readFile(filePath)
-      const arrayBuffer = buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength)
+    const files: ImportedAudioFilePayload[] = []
+    let totalBytes = 0
+
+    for (const filePath of selectedPaths) {
+      const name = path.basename(filePath)
+      try {
+        const stat = await fs.stat(filePath)
+        if (!stat.isFile()) {
+          skipped.push(`${name}: not a regular file`)
+          continue
+        }
+        if (stat.size > MAX_AUDIO_IMPORT_BYTES) {
+          skipped.push(`${name}: exceeds 500 MB limit`)
+          continue
+        }
+        if (totalBytes + stat.size > MAX_AUDIO_IMPORT_BATCH_BYTES) {
+          skipped.push(`${name}: batch exceeds 1 GB total limit`)
+          continue
+        }
+
+        const buf = await fs.readFile(filePath)
+        totalBytes += buf.byteLength
+        const arrayBuffer = buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength)
+        files.push({ name, data: arrayBuffer })
+      } catch (err) {
+        skipped.push(`${name}: ${err instanceof Error ? err.message : 'failed to read'}`)
+      }
+    }
+
+    if (files.length === 0) {
       return {
         canceled: false,
-        name: path.basename(filePath),
-        data: arrayBuffer,
+        error: skipped.length > 0 ? skipped.join('; ') : 'Failed to read selected audio file(s).',
       }
-    } catch (err) {
-      return {
-        canceled: false,
-        error: err instanceof Error ? err.message : 'Failed to read audio file.',
-      }
+    }
+
+    return {
+      canceled: false,
+      files,
+      name: files[0].name,
+      data: files[0].data,
+      ...(skipped.length > 0 ? { warning: `Skipped: ${skipped.join('; ')}` } : {}),
     }
   }
 
@@ -768,17 +808,22 @@ export class ProjectIOService {
 
   async beginExportWav(
     win: BrowserWindow,
-    req: { defaultFilename: string },
+    req: { defaultFilename: string; format?: ExportFormat },
   ): Promise<{ canceled: boolean; transferId?: string; error?: string }> {
     await this.pruneExpiredTransfers()
     if (this.getTotalActiveTransferCount() >= MAX_CONCURRENT_TRANSFERS) {
       return { canceled: false, error: 'Too many concurrent file transfers in progress.' }
     }
 
+    const format: ExportFormat = req.format === 'mp3' ? 'mp3' : 'wav'
+    const ext = format === 'mp3' ? '.mp3' : '.wav'
     const result = await dialog.showSaveDialog(win, {
-      title: 'Export Stereo WAV',
-      defaultPath: sanitizeSuggestedName(req.defaultFilename, '.wav'),
-      filters: [{ name: 'WAV Audio', extensions: ['wav'] }],
+      title: format === 'mp3' ? 'Export Stereo MP3' : 'Export Stereo WAV',
+      defaultPath: sanitizeSuggestedName(req.defaultFilename, ext),
+      filters:
+        format === 'mp3'
+          ? [{ name: 'MP3 Audio', extensions: ['mp3'] }]
+          : [{ name: 'WAV Audio', extensions: ['wav'] }],
     })
 
     if (result.canceled || !result.filePath) {
@@ -790,7 +835,7 @@ export class ProjectIOService {
       return { canceled: false, error: 'Too many concurrent file transfers in progress.' }
     }
 
-    const targetPath = ensureExtension(result.filePath, '.wav')
+    const targetPath = ensureExtension(result.filePath, ext)
     const tmpPath = `${targetPath}.tmp-${crypto.randomBytes(6).toString('hex')}`
 
     try {

@@ -28,6 +28,7 @@ export const TrackHeader: React.FC<TrackHeaderProps> = ({
   const isCountingIn = useDawStore((s) => s.isCountingIn)
   const selectTrack = useDawStore((s) => s.selectTrack)
   const renameTrack = useDawStore((s) => s.renameTrack)
+  const setTrackKind = useDawStore((s) => s.setTrackKind)
   const deleteTrack = useDawStore((s) => s.deleteTrack)
   const setTrackVolume = useDawStore((s) => s.setTrackVolume)
   const setTrackPan = useDawStore((s) => s.setTrackPan)
@@ -80,7 +81,7 @@ export const TrackHeader: React.FC<TrackHeaderProps> = ({
     >
       {/* Left: Track Name + Controls */}
       <div className={`flex flex-col justify-between min-w-0 flex-1 ${isMobile ? 'pr-1.5' : 'pr-2.5'}`}>
-        {/* Top Row: Name + Armed Dot (+ Delete on desktop) */}
+        {/* Top Row: Name + Track Kind Toggle + Armed Dot (+ Delete on desktop) */}
         <div className="flex items-center justify-between gap-1 min-w-0">
           {isEditingName ? (
             <input
@@ -127,6 +128,39 @@ export const TrackHeader: React.FC<TrackHeaderProps> = ({
           )}
 
           <div className="flex items-center gap-1 shrink-0">
+            <button
+              type="button"
+              disabled={isBusyRecording}
+              data-testid={`track-kind-${index}`}
+              aria-label={`Track type ${track.kind === 'vocal' ? 'Vocal' : 'Backing'} for ${track.name} — click to switch`}
+              title={
+                track.kind === 'vocal'
+                  ? 'Vocal track (pitch contour analyzed) — click to switch to Backing'
+                  : 'Backing track (pitch analysis skipped) — click to switch to Vocal'
+              }
+              onClick={(e) => {
+                e.stopPropagation()
+                e.currentTarget.blur()
+                if (isBusyRecording) return
+                setTrackKind(track.id, track.kind === 'vocal' ? 'backing' : 'vocal')
+              }}
+              className="px-1 rounded-[2px] border cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+              style={{
+                height: 15,
+                lineHeight: '13px',
+                fontSize: '8px',
+                fontWeight: 700,
+                letterSpacing: '0.06em',
+                color: track.kind === 'vocal' ? 'var(--ink-primary)' : 'var(--ink-muted)',
+                borderColor:
+                  track.kind === 'vocal' ? 'var(--border-strong)' : 'var(--border-hairline)',
+                backgroundColor:
+                  track.kind === 'vocal' ? 'var(--bg-surface)' : 'transparent',
+              }}
+            >
+              {track.kind === 'vocal' ? 'VOX' : 'BG'}
+            </button>
+
             {track.recordArmed && (
               <span
                 title="Record armed"

@@ -1,5 +1,7 @@
-import { app, ipcMain } from 'electron'
+import { app, ipcMain, shell } from 'electron'
 import type { BrowserWindow, IpcMainInvokeEvent } from 'electron'
+import { isAllowedExternalUrl } from '../shared/stemTools'
+import type { ExportFormat } from '../shared/types'
 import {
   getMicPermissionStatus,
   isTrustedAppOrigin,
@@ -27,6 +29,7 @@ export const IPC_CHANNELS = {
   relaunchApp: 'inton:relaunchApp',
   resetActiveProject: 'inton:resetActiveProject',
   openAudioFileDialog: 'inton:openAudioFileDialog',
+  openExternalUrl: 'inton:openExternalUrl',
   beginSaveProject: 'inton:beginSaveProject',
   writeProjectAssetChunk: 'inton:writeProjectAssetChunk',
   commitProjectSave: 'inton:commitProjectSave',
@@ -52,6 +55,7 @@ const INVOKE_CHANNELS = [
   IPC_CHANNELS.relaunchApp,
   IPC_CHANNELS.resetActiveProject,
   IPC_CHANNELS.openAudioFileDialog,
+  IPC_CHANNELS.openExternalUrl,
   IPC_CHANNELS.beginSaveProject,
   IPC_CHANNELS.writeProjectAssetChunk,
   IPC_CHANNELS.commitProjectSave,
@@ -199,6 +203,24 @@ export function registerIpcHandlers(options: IpcHandlerOptions): void {
     return projectIO.openAudioFileDialog(win)
   })
 
+  ipcMain.handle(IPC_CHANNELS.openExternalUrl, async (event, rawReq: unknown) => {
+    assertTrustedSender(event)
+    const obj = assertRecord(rawReq, 'openExternalUrl')
+    const url = assertNonEmptyString(obj.url, 'url', 256)
+    if (!isAllowedExternalUrl(url)) {
+      return { ok: false, error: 'URL is not in the approved stem-tool allowlist.' }
+    }
+    try {
+      await shell.openExternal(url)
+      return { ok: true }
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Failed to open external browser.',
+      }
+    }
+  })
+
   ipcMain.handle(IPC_CHANNELS.beginSaveProject, async (event, rawReq: unknown) => {
     const win = assertTrustedSender(event)
     const obj = assertRecord(rawReq, 'beginSaveProject')
@@ -306,8 +328,17 @@ export function registerIpcHandlers(options: IpcHandlerOptions): void {
   ipcMain.handle(IPC_CHANNELS.beginExportWav, async (event, rawReq: unknown) => {
     const win = assertTrustedSender(event)
     const obj = assertRecord(rawReq, 'beginExportWav')
+    let format: ExportFormat = 'wav'
+    if (obj.format !== undefined) {
+      const rawFormat = assertString(obj.format, 'format', 16)
+      if (rawFormat !== 'wav' && rawFormat !== 'mp3') {
+        throw new Error(`Invalid IPC field 'format': expected 'wav' or 'mp3'`)
+      }
+      format = rawFormat
+    }
     const req = {
       defaultFilename: assertString(obj.defaultFilename, 'defaultFilename', MAX_FILENAME_LEN),
+      format,
     }
     return projectIO.beginExportWav(win, req)
   })

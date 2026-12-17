@@ -1,7 +1,17 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { audioEngine } from '../../audio/audioEngine'
-import type { ExportWavOptions } from '../../shared/types'
+import type { ExportAudioOptions, ExportFormat, Mp3BitrateKbps } from '../../shared/types'
 import { useDawStore } from '../../store/dawStore'
+
+function stripAudioExt(name: string): string {
+  return name.replace(/\.(wav|mp3)$/i, '').trim()
+}
+
+function withFormatExt(name: string, format: ExportFormat): string {
+  const ext = format === 'mp3' ? '.mp3' : '.wav'
+  const base = stripAudioExt(name) || 'Inton Mix'
+  return `${base}${ext}`
+}
 
 export const ExportModal: React.FC = () => {
   const isOpen = useDawStore((s) => s.isExportModalOpen)
@@ -12,8 +22,10 @@ export const ExportModal: React.FC = () => {
   const dialogRef = useRef<HTMLDivElement | null>(null)
   const filenameInputRef = useRef<HTMLInputElement | null>(null)
 
+  const [format, setFormat] = useState<ExportFormat>('wav')
   const [sampleRate, setSampleRate] = useState<44100 | 48000>(48000)
   const [bitDepth, setBitDepth] = useState<16 | 24>(24)
+  const [mp3BitrateKbps, setMp3BitrateKbps] = useState<Mp3BitrateKbps>(320)
   const [normalize, setNormalize] = useState<boolean>(true)
   const [filename, setFilename] = useState<string>(`${projectName}.wav`)
   const [isExporting, setIsExporting] = useState<boolean>(false)
@@ -21,14 +33,14 @@ export const ExportModal: React.FC = () => {
 
   useEffect(() => {
     if (isOpen) {
-      const clean = projectName.replace(/\.wav$/i, '').trim() || 'Inton Mix'
-      setFilename(`${clean}.wav`)
+      setFilename(withFormatExt(projectName, format))
       setErrorText(null)
       requestAnimationFrame(() => {
         filenameInputRef.current?.focus()
         filenameInputRef.current?.select()
       })
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isOpen, projectName])
 
   useEffect(() => {
@@ -64,22 +76,27 @@ export const ExportModal: React.FC = () => {
 
   if (!isOpen) return null
 
+  const handleSelectFormat = (nextFormat: ExportFormat) => {
+    setFormat(nextFormat)
+    setFilename((prev) => withFormatExt(prev, nextFormat))
+  }
+
   const handleConfirm = async () => {
     if (isExporting) return
     setIsExporting(true)
     setErrorText(null)
     try {
-      const safeName = filename.trim().endsWith('.wav')
-        ? filename.trim()
-        : `${filename.trim() || 'Inton Mix'}.wav`
-      const options: ExportWavOptions = {
+      const safeName = withFormatExt(filename, format)
+      const options: ExportAudioOptions = {
+        format,
         sampleRate,
         bitDepth,
+        mp3BitrateKbps,
         normalize,
         targetPeakDbfs: -1.0,
         filename: safeName,
       }
-      await audioEngine.exportStereoWav(options)
+      await audioEngine.exportStereoAudio(options)
       setExportModalOpen(false)
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
@@ -118,7 +135,7 @@ export const ExportModal: React.FC = () => {
           style={{ borderColor: 'var(--border-hairline)' }}
         >
           <h2 id="export-modal-title" className="sw-section-label m-0">
-            03 / EXPORT STEREO WAV
+            03 / EXPORT STEREO AUDIO
           </h2>
           <button
             type="button"
@@ -188,9 +205,28 @@ export const ExportModal: React.FC = () => {
             >
               FORMAT
             </span>
-            <span className="tabular" style={{ fontSize: '11px', fontWeight: 600 }}>
-              WAV (PCM)
-            </span>
+            <div className="sw-segmented" role="group" aria-label="Export format">
+              <button
+                type="button"
+                disabled={isExporting}
+                aria-pressed={format === 'wav'}
+                data-testid="export-format-wav"
+                className={`sw-segmented__item ${format === 'wav' ? 'is-active' : ''}`}
+                onClick={() => handleSelectFormat('wav')}
+              >
+                WAV
+              </button>
+              <button
+                type="button"
+                disabled={isExporting}
+                aria-pressed={format === 'mp3'}
+                data-testid="export-format-mp3"
+                className={`sw-segmented__item ${format === 'mp3' ? 'is-active' : ''}`}
+                onClick={() => handleSelectFormat('mp3')}
+              >
+                MP3
+              </button>
+            </div>
           </div>
 
           {/* Sample Rate */}
@@ -232,44 +268,77 @@ export const ExportModal: React.FC = () => {
             </div>
           </div>
 
-          {/* Bit Depth */}
-          <div
-            className="flex items-center justify-between py-2.5 border-b"
-            style={{ borderColor: 'var(--bg-subtle)' }}
-          >
-            <span
-              style={{
-                fontSize: '10px',
-                fontWeight: 600,
-                letterSpacing: '0.08em',
-                color: 'var(--ink-secondary)',
-              }}
+          {/* Bit Depth (WAV) or Bitrate (MP3) */}
+          {format === 'wav' ? (
+            <div
+              className="flex items-center justify-between py-2.5 border-b"
+              style={{ borderColor: 'var(--bg-subtle)' }}
             >
-              BIT DEPTH
-            </span>
-            <div className="sw-segmented" role="group" aria-label="Bit depth">
-              <button
-                type="button"
-                disabled={isExporting}
-                aria-pressed={bitDepth === 16}
-                data-testid="export-bd-16"
-                className={`sw-segmented__item sw-segmented__item--preserve-case tabular ${bitDepth === 16 ? 'is-active' : ''}`}
-                onClick={() => setBitDepth(16)}
+              <span
+                style={{
+                  fontSize: '10px',
+                  fontWeight: 600,
+                  letterSpacing: '0.08em',
+                  color: 'var(--ink-secondary)',
+                }}
               >
-                16-bit
-              </button>
-              <button
-                type="button"
-                disabled={isExporting}
-                aria-pressed={bitDepth === 24}
-                data-testid="export-bd-24"
-                className={`sw-segmented__item sw-segmented__item--preserve-case tabular ${bitDepth === 24 ? 'is-active' : ''}`}
-                onClick={() => setBitDepth(24)}
-              >
-                24-bit
-              </button>
+                BIT DEPTH
+              </span>
+              <div className="sw-segmented" role="group" aria-label="Bit depth">
+                <button
+                  type="button"
+                  disabled={isExporting}
+                  aria-pressed={bitDepth === 16}
+                  data-testid="export-bd-16"
+                  className={`sw-segmented__item sw-segmented__item--preserve-case tabular ${bitDepth === 16 ? 'is-active' : ''}`}
+                  onClick={() => setBitDepth(16)}
+                >
+                  16-bit
+                </button>
+                <button
+                  type="button"
+                  disabled={isExporting}
+                  aria-pressed={bitDepth === 24}
+                  data-testid="export-bd-24"
+                  className={`sw-segmented__item sw-segmented__item--preserve-case tabular ${bitDepth === 24 ? 'is-active' : ''}`}
+                  onClick={() => setBitDepth(24)}
+                >
+                  24-bit
+                </button>
+              </div>
             </div>
-          </div>
+          ) : (
+            <div
+              className="flex items-center justify-between py-2.5 border-b"
+              style={{ borderColor: 'var(--bg-subtle)' }}
+            >
+              <span
+                style={{
+                  fontSize: '10px',
+                  fontWeight: 600,
+                  letterSpacing: '0.08em',
+                  color: 'var(--ink-secondary)',
+                }}
+              >
+                BITRATE (CBR)
+              </span>
+              <div className="sw-segmented" role="group" aria-label="MP3 bitrate">
+                {([192, 256, 320] as const).map((kbps) => (
+                  <button
+                    key={kbps}
+                    type="button"
+                    disabled={isExporting}
+                    aria-pressed={mp3BitrateKbps === kbps}
+                    data-testid={`export-mp3-${kbps}`}
+                    className={`sw-segmented__item sw-segmented__item--preserve-case tabular ${mp3BitrateKbps === kbps ? 'is-active' : ''}`}
+                    onClick={() => setMp3BitrateKbps(kbps)}
+                  >
+                    {kbps} kbps
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
 
           {/* Normalize */}
           <div
@@ -341,7 +410,7 @@ export const ExportModal: React.FC = () => {
               CHANNELS
             </span>
             <span className="tabular" style={{ fontSize: '11px', fontWeight: 600 }}>
-              STEREO INTERLEAVED
+              {format === 'mp3' ? 'STEREO (MPEG-1 L3)' : 'STEREO INTERLEAVED'}
             </span>
           </div>
         </div>
@@ -381,7 +450,7 @@ export const ExportModal: React.FC = () => {
             className="sw-btn sw-btn--primary"
             onClick={handleConfirm}
           >
-            {isExporting ? 'RENDERING…' : 'EXPORT →'}
+            {isExporting ? (format === 'mp3' ? 'ENCODING MP3…' : 'RENDERING…') : 'EXPORT →'}
           </button>
         </div>
       </div>

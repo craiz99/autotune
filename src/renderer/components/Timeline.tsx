@@ -1,7 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { audioEngine } from '../../audio/audioEngine'
 import { useDawStore } from '../../store/dawStore'
-import { importAudioFromDialog, importAudioFromFile } from '../utils/importAudio'
 import { ClipView } from './ClipView'
 import { Dial } from './Dial'
 import { TrackHeader } from './TrackHeader'
@@ -83,11 +82,11 @@ export const Timeline: React.FC<TimelineProps> = ({
   const deleteClip = useDawStore((s) => s.deleteClip)
   const beginTransaction = useDawStore((s) => s.beginTransaction)
   const commitTransaction = useDawStore((s) => s.commitTransaction)
+  const setImportModalOpen = useDawStore((s) => s.setImportModalOpen)
 
   const headerScrollRef = useRef<HTMLDivElement | null>(null)
   const lanesScrollRef = useRef<HTMLDivElement | null>(null)
   const scrubPillRef = useRef<HTMLDivElement | null>(null)
-  const audioFileInputRef = useRef<HTMLInputElement | null>(null)
   const syncingTargetRef = useRef<'headers' | 'lanes' | null>(null)
   const syncResetRafRef = useRef<number | null>(null)
   const prevTrackCountRef = useRef<number>(tracks.length)
@@ -428,9 +427,10 @@ export const Timeline: React.FC<TimelineProps> = ({
     addTrack('vocal', undefined, { autoArm: true })
   }, [addTrack, isBusyRecording])
 
-  const handleAddAudioLayer = useCallback(async () => {
-    await importAudioFromDialog(audioFileInputRef)
-  }, [])
+  const handleAddAudioLayer = useCallback(() => {
+    if (isBusyRecording) return
+    setImportModalOpen(true)
+  }, [isBusyRecording, setImportModalOpen])
 
   const selectedTrack = tracks.find((t) => t.id === selectedTrackId) ?? null
   const selectedClip = selectedTrack?.clips.find((c) => c.id === selectedClipId) ?? null
@@ -555,10 +555,10 @@ export const Timeline: React.FC<TimelineProps> = ({
                 type="button"
                 data-testid="btn-add-audio-layer"
                 disabled={isBusyRecording}
-                title="Import an audio file onto a new backing layer (⌘I)"
+                title="Import audio or stems onto new layers (⌘I)"
                 onClick={(e) => {
                   e.currentTarget.blur()
-                  void handleAddAudioLayer()
+                  handleAddAudioLayer()
                 }}
                 className="sw-btn flex-1"
                 style={{
@@ -570,18 +570,6 @@ export const Timeline: React.FC<TimelineProps> = ({
               >
                 {isMobile ? '+ AUD' : '+ AUDIO'}
               </button>
-
-              <input
-                ref={audioFileInputRef}
-                type="file"
-                accept="audio/*,.wav,.mp3,.m4a,.aif,.aiff,.flac,.ogg"
-                className="hidden"
-                onChange={(e) => {
-                  const file = e.target.files?.[0]
-                  e.target.value = ''
-                  void importAudioFromFile(file)
-                }}
-              />
             </div>
           </div>
         </div>

@@ -1,5 +1,6 @@
 import { create } from 'zustand'
 import { canonicalizeNoteOverrides, clamp, ensureNonEmptyMask } from '../shared/musicTheory'
+import { classifyStemFilename, formatStemTrackName } from '../shared/stemClassifier'
 import {
   createDefaultPitchSettings,
   createDefaultToneSettings,
@@ -28,6 +29,13 @@ export interface DawBanner {
   actionLabel?: string
 }
 
+export interface ImportedTrackEntry {
+  asset: AssetMeta
+  kind?: TrackKind
+  timelineStart?: number
+  name?: string
+}
+
 export interface DawStoreState {
   // Serializable project state & undo/redo history
   project: Project
@@ -49,6 +57,7 @@ export interface DawStoreState {
   isCountingIn: boolean
   persistedAssetIds: string[]
   activeBanner: DawBanner | null
+  isImportModalOpen: boolean
   isExportModalOpen: boolean
   isMicPopoverOpen: boolean
 }
@@ -70,9 +79,14 @@ export interface DawStoreActions {
     asset: AssetMeta,
     timelineStart?: number,
     name?: string,
+    kind?: TrackKind,
   ) => { trackId: string; clipId: string } | null
+  addImportedTracks: (
+    entries: readonly ImportedTrackEntry[],
+  ) => { trackId: string; clipId: string; kind: TrackKind }[]
   deleteTrack: (trackId: string) => boolean
   renameTrack: (trackId: string, name: string) => void
+  setTrackKind: (trackId: string, kind: TrackKind) => void
   setTrackVolume: (trackId: string, volume: number) => void
   setTrackPan: (trackId: string, pan: number) => void
   toggleTrackMute: (trackId: string) => void
@@ -137,6 +151,7 @@ export interface DawStoreActions {
   setCountingIn: (countingIn: boolean) => void
   setPersistedAssetIds: (ids: string[]) => void
   setActiveBanner: (banner: DawBanner | null) => void
+  setImportModalOpen: (open: boolean) => void
   setExportModalOpen: (open: boolean) => void
   setMicPopoverOpen: (open: boolean) => void
 }
@@ -530,6 +545,7 @@ function createInitialState(): DawStoreState {
     isCountingIn: false,
     persistedAssetIds: [],
     activeBanner: null,
+    isImportModalOpen: false,
     isExportModalOpen: false,
     isMicPopoverOpen: false,
   }
@@ -669,52 +685,69 @@ export const useDawStore = create<DawStore>()((set, get) => {
       return createdId
     },
 
-    addImportedTrack(asset, timelineStart = 0, name) {
+    addImportedTracks(entries) {
       const s = get()
-      if (s.isRecording || s.isCountingIn) return null
-      if (!asset || asset.duration < MIN_CLIP_DURATION_SEC) return null
+      if (s.isRecording || s.isCountingIn) return []
+      const validEntries = entries.filter(
+        (entry) => entry && entry.asset && entry.asset.duration >= MIN_CLIP_DURATION_SEC,
+      )
+      if (validEntries.length === 0) return []
 
-      let result: { trackId: string; clipId: string } | null = null
+      const created: { trackId: string; clipId: string; kind: TrackKind }[] = []
 
       applyProjectUpdate(
         (p) => {
-          const prefix = formatTrackPrefix(p.tracks.length)
-          const baseName = (name ?? asset.name).replace(/\.[^.]+$/, '').trim() || 'BACKING'
-          const track = createTrack('backing', `${prefix} ${baseName.toUpperCase()}`, false)
-          // Backing tracks always default pitch correction OFF
-          track.pitch.enabled = false
+          const nextAssets = { ...p.assets }
+          const addedTracks: Track[] = []
 
-          const clip: Clip = {
-            id: generateId(),
-            assetId: asset.id,
-            name: asset.name,
-            timelineStart: Math.max(0, timelineStart),
-            trimStart: 0,
-            duration: asset.duration,
+          for (let i = 0; i < validEntries.length; i++) {
+            const entry = validEntries[i]
+            const resolvedName = entry.name ?? entry.asset.name
+            const kind: TrackKind = entry.kind ?? classifyStemFilename(resolvedName)
+            const prefix = formatTrackPrefix(p.tracks.length + addedTracks.length)
+            const label = formatStemTrackName(resolvedName, kind)
+            const track = createTrack(kind, `${prefix} ${label}`, false)
+            // Imported tracks always start with Pitch Correction OFF until manually enabled
+            track.pitch.enabled = false
+
+            const clip: Clip = {
+              id: generateId(),
+              assetId: entry.asset.id,
+              name: entry.asset.name,
+              timelineStart: Math.max(0, entry.timelineStart ?? 0),
+              trimStart: 0,
+              duration: entry.asset.duration,
+            }
+            track.clips = [clip]
+            addedTracks.push(track)
+            nextAssets[entry.asset.id] = { ...entry.asset }
+            created.push({ trackId: track.id, clipId: clip.id, kind })
           }
-          track.clips = [clip]
-          result = { trackId: track.id, clipId: clip.id }
 
           return {
             ...p,
-            assets: {
-              ...p.assets,
-              [asset.id]: { ...asset },
-            },
-            tracks: [...p.tracks, track],
+            assets: nextAssets,
+            tracks: [...p.tracks, ...addedTracks],
           }
         },
-        () =>
-          result
-            ? {
-                selectedTrackId: result.trackId,
-                selectedClipId: result.clipId,
-                lrCompareTrackId: null,
-              }
-            : {},
+        () => {
+          if (created.length === 0) return {}
+          const preferred = created.find((c) => c.kind === 'vocal') ?? created[0]
+          return {
+            selectedTrackId: preferred.trackId,
+            selectedClipId: preferred.clipId,
+            lrCompareTrackId: null,
+          }
+        },
       )
 
-      return result
+      return created
+    },
+
+    addImportedTrack(asset, timelineStart = 0, name, kind) {
+      const created = get().addImportedTracks([{ asset, timelineStart, name, kind }])
+      if (created.length === 0) return null
+      return { trackId: created[0].trackId, clipId: created[0].clipId }
     },
 
     deleteTrack(trackId) {
@@ -746,6 +779,19 @@ export const useDawStore = create<DawStore>()((set, get) => {
         return {
           ...p,
           tracks: p.tracks.map((t) => (t.id === trackId ? { ...t, name: trimmed } : t)),
+        }
+      })
+    },
+
+    setTrackKind(trackId, kind) {
+      const s = get()
+      if (s.isRecording || s.isCountingIn) return
+      applyProjectUpdate((p) => {
+        const target = p.tracks.find((t) => t.id === trackId)
+        if (!target || target.kind === kind) return null
+        return {
+          ...p,
+          tracks: p.tracks.map((t) => (t.id === trackId ? { ...t, kind } : t)),
         }
       })
     },
@@ -1704,6 +1750,10 @@ export const useDawStore = create<DawStore>()((set, get) => {
 
     setActiveBanner(activeBanner) {
       set({ activeBanner })
+    },
+
+    setImportModalOpen(isImportModalOpen) {
+      set({ isImportModalOpen })
     },
 
     setExportModalOpen(isExportModalOpen) {

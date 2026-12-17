@@ -5,8 +5,8 @@ import { useDawStore } from '../../store/dawStore'
 export const MAX_IMPORT_BYTES = 500 * 1024 * 1024
 
 /**
- * Shared audio import dialog helper used by TopBar, Timeline "+ AUDIO", and menu IPC.
- * Guards against active recording/count-in both before and after awaiting the dialog.
+ * Shared audio import dialog helper used by direct callers and tests.
+ * Supports multi-file selection in Electron and browser fallback inputs.
  */
 export async function importAudioFromDialog(
   fallbackFileInputRef?: React.RefObject<HTMLInputElement | null>,
@@ -24,8 +24,19 @@ export async function importAudioFromDialog(
         post.setActiveBanner({ type: 'error', message: res.error })
         return
       }
-      if (res.name && res.data) {
-        await audioEngine.importAudioBuffer(res.name, res.data)
+      const payloads =
+        res.files && res.files.length > 0
+          ? res.files
+          : res.name && res.data
+            ? [{ name: res.name, data: res.data }]
+            : []
+      if (payloads.length > 0) {
+        await audioEngine.importAudioBuffers(
+          payloads.map((f) => ({ name: f.name, arrayBuffer: f.data })),
+        )
+      }
+      if (res.warning) {
+        useDawStore.getState().setActiveBanner({ type: 'warning', message: res.warning })
       }
     } catch (err) {
       useDawStore.getState().setActiveBanner({
@@ -40,27 +51,59 @@ export async function importAudioFromDialog(
 }
 
 /**
- * Browser fallback file-input import handler with size and recording guards.
+ * Batch browser file-input / drag-and-drop import handler with size and recording guards.
  */
-export async function importAudioFromFile(file: File | undefined): Promise<void> {
-  if (!file) return
+export async function importAudioFromFiles(files: readonly File[]): Promise<void> {
+  if (files.length === 0) return
   const pre = useDawStore.getState()
   if (pre.isRecording || pre.isCountingIn) return
 
-  if (file.size > MAX_IMPORT_BYTES) {
-    pre.setActiveBanner({ type: 'error', message: 'Audio file exceeds 500 MB limit.' })
+  const items: { name: string; arrayBuffer: ArrayBuffer }[] = []
+  const skipped: string[] = []
+
+  for (const file of files) {
+    if (file.size > MAX_IMPORT_BYTES) {
+      skipped.push(`${file.name} exceeds 500 MB limit`)
+      continue
+    }
+    try {
+      const buf = await file.arrayBuffer()
+      items.push({ name: file.name, arrayBuffer: buf })
+    } catch (err) {
+      skipped.push(`${file.name}: ${err instanceof Error ? err.message : String(err)}`)
+    }
+  }
+
+  const post = useDawStore.getState()
+  if (post.isRecording || post.isCountingIn) return
+
+  if (items.length === 0) {
+    if (skipped.length > 0) {
+      post.setActiveBanner({ type: 'error', message: `Import failed: ${skipped.join('; ')}` })
+    }
     return
   }
 
   try {
-    const buf = await file.arrayBuffer()
-    const post = useDawStore.getState()
-    if (post.isRecording || post.isCountingIn) return
-    await audioEngine.importAudioBuffer(file.name, buf)
+    await audioEngine.importAudioBuffers(items)
+    if (skipped.length > 0) {
+      useDawStore.getState().setActiveBanner({
+        type: 'warning',
+        message: `Imported ${items.length} file(s). Skipped: ${skipped.join('; ')}`,
+      })
+    }
   } catch (err) {
     useDawStore.getState().setActiveBanner({
       type: 'error',
       message: `Import failed: ${err instanceof Error ? err.message : String(err)}`,
     })
   }
+}
+
+/**
+ * Single-file browser fallback import helper delegating to `importAudioFromFiles`.
+ */
+export async function importAudioFromFile(file: File | undefined): Promise<void> {
+  if (!file) return
+  await importAudioFromFiles([file])
 }

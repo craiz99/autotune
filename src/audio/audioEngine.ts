@@ -8,6 +8,7 @@ import {
   midiToHz,
   midiToNoteName,
 } from '../shared/musicTheory'
+import { classifyStemFilename, sortStemImportBatch } from '../shared/stemClassifier'
 import {
   MIN_CLIP_DURATION_SEC,
   PROJECT_SCHEMA_VERSION,
@@ -17,6 +18,7 @@ import type {
   AudioInputConfig,
   Clip,
   EffectivePitchParams,
+  ExportAudioOptions,
   ExportWavOptions,
   ExternalOpenRequest,
   MicDiagnosticsState,
@@ -24,6 +26,7 @@ import type {
   PitchContourOutput,
   Project,
   Track,
+  TrackKind,
 } from '../shared/types'
 import { validateProjectAudio, WEB_ARCHIVE_BYTES } from '../shared/projectAudio'
 import { decodeWav, encodeWav } from '../shared/wavCodec'
@@ -35,11 +38,12 @@ import {
   isTrackAudible,
   useDawStore,
 } from '../store/dawStore'
+import type { ImportedTrackEntry } from '../store/dawStore'
 import { AudioBufferPool } from './audioBufferPool'
 import { MetronomeScheduler } from './metronome'
 import { detectIsIOSDevice, MicInputManager } from './micInputManager'
 import { ExportBuffers } from './exportBuffers'
-import { exportProjectToWav } from './offlineExport'
+import { exportProjectToAudio } from './offlineExport'
 import type { PitchWorkerRequest, PitchWorkerResponse } from './pitchWorker'
 import { buildMasterGraph, buildTrackStripGraph } from './trackStrip'
 import type { MasterGraph, TrackStripGraph } from './trackStrip'
@@ -2914,36 +2918,108 @@ export class AudioEngine {
     }
   }
 
-  async importAudioBuffer(name: string, arrayBuffer: ArrayBuffer): Promise<void> {
+  async importAudioBuffers(
+    items: readonly { name: string; arrayBuffer: ArrayBuffer; kind?: TrackKind }[],
+  ): Promise<{ importedCount: number; failed: { name: string; reason: string }[] }> {
     this.init()
-    const ctx = await this.ensureAudioContextCreated()
-    const audioBuffer = await this.decodeArrayBufferToAudioBuffer(ctx, arrayBuffer)
+    if (items.length === 0) return { importedCount: 0, failed: [] }
 
-    if (audioBuffer.duration < MIN_CLIP_DURATION_SEC) {
+    const ctx = await this.ensureAudioContextCreated()
+    const failed: { name: string; reason: string }[] = []
+    const decodedItems: {
+      name: string
+      kind: TrackKind
+      assetId: string
+      buffer: AudioBuffer
+      meta: AssetMeta
+    }[] = []
+
+    for (const item of items) {
+      try {
+        const audioBuffer = await this.decodeArrayBufferToAudioBuffer(ctx, item.arrayBuffer)
+        if (audioBuffer.duration < MIN_CLIP_DURATION_SEC) {
+          failed.push({
+            name: item.name,
+            reason: `shorter than ${MIN_CLIP_DURATION_SEC}s`,
+          })
+          continue
+        }
+        const assetId = generateId()
+        const kind: TrackKind = item.kind ?? classifyStemFilename(item.name)
+        const meta: AssetMeta = {
+          id: assetId,
+          name: item.name,
+          sampleRate: audioBuffer.sampleRate,
+          numberOfChannels: audioBuffer.numberOfChannels,
+          duration: audioBuffer.duration,
+          sourceKind: 'imported',
+        }
+        decodedItems.push({ name: item.name, kind, assetId, buffer: audioBuffer, meta })
+      } catch (err) {
+        failed.push({
+          name: item.name,
+          reason: err instanceof Error ? err.message : 'unsupported or corrupt audio file',
+        })
+      }
+    }
+
+    if (decodedItems.length === 0) {
+      const firstFail = failed[0]
+      useDawStore.getState().setActiveBanner({
+        type: 'error',
+        message: firstFail
+          ? `Could not import "${firstFail.name}": ${firstFail.reason}.`
+          : 'No valid audio files could be imported.',
+      })
+      return { importedCount: 0, failed }
+    }
+
+    const ordered = sortStemImportBatch(decodedItems)
+    for (const entry of ordered) {
+      this.bufferPool.setDryBuffer(entry.assetId, entry.buffer)
+    }
+
+    const storeEntries: ImportedTrackEntry[] = ordered.map((entry) => ({
+      asset: entry.meta,
+      kind: entry.kind,
+      timelineStart: 0,
+      name: entry.name,
+    }))
+
+    const added = useDawStore.getState().addImportedTracks(storeEntries)
+    if (added.length === 0) {
+      // Evict orphaned dry buffers immediately if store rejected the import (e.g. recording/count-in)
+      this.bufferPool.garbageCollect(getReferencedAssetIds(useDawStore.getState()))
+      return { importedCount: 0, failed }
+    }
+
+    const vocalCount = added.filter((t) => t.kind === 'vocal').length
+    const backingCount = added.length - vocalCount
+    const summaryParts: string[] = []
+    if (vocalCount > 0) summaryParts.push(`${vocalCount} vocal`)
+    if (backingCount > 0) summaryParts.push(`${backingCount} backing`)
+
+    if (failed.length > 0) {
       useDawStore.getState().setActiveBanner({
         type: 'warning',
-        message: `"${name}" is shorter than ${MIN_CLIP_DURATION_SEC}s and could not be imported.`,
+        message: `Imported ${added.length} track${added.length === 1 ? '' : 's'} (${summaryParts.join(', ')}). Skipped ${failed.length}: ${failed.map((f) => f.name).join(', ')}.`,
       })
-      return
+    } else if (added.length > 1 || vocalCount > 0) {
+      useDawStore.getState().setActiveBanner({
+        type: 'info',
+        message: `Imported ${added.length} track${added.length === 1 ? '' : 's'} (${summaryParts.join(', ')}). Pitch Correction starts OFF until enabled.`,
+      })
     }
 
-    const assetId = generateId()
-    this.bufferPool.setDryBuffer(assetId, audioBuffer)
+    return { importedCount: added.length, failed }
+  }
 
-    const meta: AssetMeta = {
-      id: assetId,
-      name,
-      sampleRate: audioBuffer.sampleRate,
-      numberOfChannels: audioBuffer.numberOfChannels,
-      duration: audioBuffer.duration,
-      sourceKind: 'imported',
-    }
-
-    const added = useDawStore.getState().addImportedTrack(meta, 0, name)
-    if (!added) {
-      // Evict orphaned dry buffer immediately if store rejected the import (e.g. recording/count-in)
-      this.bufferPool.garbageCollect(getReferencedAssetIds(useDawStore.getState()))
-    }
+  async importAudioBuffer(
+    name: string,
+    arrayBuffer: ArrayBuffer,
+    kind?: TrackKind,
+  ): Promise<void> {
+    await this.importAudioBuffers([{ name, arrayBuffer, kind }])
   }
 
   loadDemoSession(): Promise<void> {
@@ -3643,12 +3719,27 @@ export class AudioEngine {
   }
 
   async exportStereoWav(options: ExportWavOptions): Promise<void> {
+    await this.exportStereoAudio({
+      ...options,
+      format: 'wav',
+      mp3BitrateKbps: 320,
+    })
+  }
+
+  async exportStereoAudio(options: ExportAudioOptions): Promise<void> {
     this.init()
     const api = window.intonApi
+    const isMp3 = options.format === 'mp3'
+    const ext = isMp3 ? '.mp3' : '.wav'
+    const mimeType = isMp3 ? 'audio/mpeg' : 'audio/wav'
+    const formatLabel = isMp3 ? `stereo MP3 (${options.mp3BitrateKbps} kbps)` : 'stereo WAV'
 
     let transferId: string | undefined
     if (api) {
-      const beginRes = await api.beginExportWav({ defaultFilename: options.filename })
+      const beginRes = await api.beginExportWav({
+        defaultFilename: options.filename,
+        format: options.format,
+      })
       if (beginRes.canceled) return
       if (beginRes.error || !beginRes.transferId) {
         useDawStore.getState().setActiveBanner({
@@ -3664,47 +3755,47 @@ export class AudioEngine {
       const exportProject = useDawStore.getState().project
       const buffers = await this.prepareExportBuffers(exportProject)
 
-      const wavBytes = await exportProjectToWav({
+      const encodedBytes = await exportProjectToAudio({
         project: exportProject,
         options,
         resolveClipBuffer: (clip) => buffers.resolve(clip),
       })
 
       if (api && transferId) {
-        for (let offset = 0; offset < wavBytes.byteLength; offset += IPC_CHUNK_BYTES) {
-          const slice = wavBytes.subarray(
+        for (let offset = 0; offset < encodedBytes.byteLength; offset += IPC_CHUNK_BYTES) {
+          const slice = encodedBytes.subarray(
             offset,
-            Math.min(wavBytes.byteLength, offset + IPC_CHUNK_BYTES),
+            Math.min(encodedBytes.byteLength, offset + IPC_CHUNK_BYTES),
           )
           const chunkRes = await api.writeExportWavChunk({
             transferId,
             data: slice,
           })
           if (!chunkRes.ok) {
-            throw new Error(chunkRes.error ?? 'Failed to write WAV export chunk.')
+            throw new Error(chunkRes.error ?? `Failed to write ${options.format.toUpperCase()} export chunk.`)
           }
         }
 
         const commitRes = await api.commitExportWav({ transferId })
         if (!commitRes.ok) {
-          throw new Error(commitRes.error ?? 'Failed to finalize WAV export.')
+          throw new Error(commitRes.error ?? `Failed to finalize ${options.format.toUpperCase()} export.`)
         }
         useDawStore.getState().setActiveBanner({
           type: 'info',
-          message: `Exported stereo WAV: ${commitRes.savedName ?? options.filename}`,
+          message: `Exported ${formatLabel}: ${commitRes.savedName ?? options.filename}`,
         })
       } else if (typeof document !== 'undefined') {
-        const filename = options.filename.endsWith('.wav')
+        const filename = options.filename.toLowerCase().endsWith(ext)
           ? options.filename
-          : `${options.filename}.wav`
-        const outcome = await this.deliverBrowserFile(wavBytes, filename, 'audio/wav')
+          : `${options.filename}${ext}`
+        const outcome = await this.deliverBrowserFile(encodedBytes, filename, mimeType)
         if (outcome === 'canceled') return
         useDawStore.getState().setActiveBanner({
           type: 'info',
           message:
             outcome === 'shared'
-              ? `Shared stereo WAV: ${filename}`
-              : `Exported stereo WAV: ${filename}`,
+              ? `Shared ${formatLabel}: ${filename}`
+              : `Exported ${formatLabel}: ${filename}`,
         })
       }
     } catch (err) {
@@ -3713,7 +3804,7 @@ export class AudioEngine {
       }
       useDawStore.getState().setActiveBanner({
         type: 'error',
-        message: err instanceof Error ? err.message : 'WAV export failed.',
+        message: err instanceof Error ? err.message : `${options.format.toUpperCase()} export failed.`,
       })
     }
   }
