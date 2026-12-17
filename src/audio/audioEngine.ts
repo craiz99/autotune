@@ -41,7 +41,12 @@ import {
 import type { ImportedTrackEntry } from '../store/dawStore'
 import { AudioBufferPool } from './audioBufferPool'
 import { MetronomeScheduler } from './metronome'
-import { detectIsIOSDevice, MicInputManager } from './micInputManager'
+import {
+  detectIsIOSDevice,
+  MicInputManager,
+  setNavigatorAudioSessionType,
+  type AudioSessionMode,
+} from './micInputManager'
 import { ExportBuffers } from './exportBuffers'
 import { exportProjectToAudio } from './offlineExport'
 import type { PitchWorkerRequest, PitchWorkerResponse } from './pitchWorker'
@@ -772,18 +777,21 @@ export class AudioEngine {
     return buf
   }
 
-  private configureAudioSession(sessionType: 'playback' | 'play-and-record'): void {
-    try {
-      const nav =
-        typeof navigator !== 'undefined'
-          ? (navigator as unknown as { audioSession?: { type: string } })
-          : null
-      if (nav?.audioSession && 'type' in nav.audioSession) {
-        nav.audioSession.type = sessionType
-      }
-    } catch {
-      // Ignore unsupported audioSession APIs
-    }
+  private configureAudioSession(sessionType: AudioSessionMode): void {
+    setNavigatorAudioSessionType(sessionType)
+  }
+
+  private hasActiveCaptureIntent(): boolean {
+    const state = useDawStore.getState()
+    return (
+      this.previewLeaseActive ||
+      this.tunerLeaseActive ||
+      this.isStartingRecord ||
+      state.isRecording ||
+      state.isCountingIn ||
+      this.micManager.hasAnyLease() ||
+      this.micManager.hasActiveStream()
+    )
   }
 
   private createAudioContextGraph(): AudioContext {
@@ -805,13 +813,18 @@ export class AudioEngine {
   }
 
   /**
-   * Synchronous gesture-entry unlock for iPadOS Safari so AudioContext creation/resume
+   * Synchronous gesture-entry unlock for iOS / iPadOS Safari so AudioContext creation/resume
    * happens inside the direct user tap handler before any `await`.
+   * Pass `'play-and-record'` on mic/tuner/record taps; never downgrades an active capture session.
    */
-  unlockAudioSync(): void {
+  unlockAudioSync(sessionType: 'playback' | 'play-and-record' = 'playback'): void {
     this.init()
     if (typeof window === 'undefined') return
-    this.configureAudioSession('playback')
+    const desiredSession: AudioSessionMode =
+      sessionType === 'play-and-record' || this.hasActiveCaptureIntent()
+        ? 'play-and-record'
+        : 'playback'
+    this.configureAudioSession(desiredSession)
     if (!this.ctx || this.ctx.state === 'closed') {
       try {
         this.createAudioContextGraph()
@@ -2022,6 +2035,7 @@ export class AudioEngine {
   async acquireMicPreview(): Promise<void> {
     this.init()
     this.previewLeaseActive = true
+    this.configureAudioSession('play-and-record')
     try {
       const ctx = await this.ensureRunningContext()
       await this.ensureRecorderWorkletLoaded(ctx)
@@ -2031,12 +2045,18 @@ export class AudioEngine {
         if (!this.micManager.hasActiveStream()) {
           this.disconnectMicNodes()
         }
+        if (!this.hasActiveCaptureIntent()) {
+          this.configureAudioSession('playback')
+        }
         return
       }
       if (!this.previewLeaseActive) {
         this.micManager.releaseLease('preview')
         if (!this.micManager.hasActiveStream()) {
           this.disconnectMicNodes()
+        }
+        if (!this.hasActiveCaptureIntent()) {
+          this.configureAudioSession('playback')
         }
         return
       }
@@ -2046,6 +2066,9 @@ export class AudioEngine {
       this.micManager.releaseLease('preview')
       if (!this.micManager.hasActiveStream()) {
         this.disconnectMicNodes()
+      }
+      if (!this.hasActiveCaptureIntent()) {
+        this.configureAudioSession('playback')
       }
       const message = err instanceof Error ? err.message : 'Unable to start microphone preview.'
       useDawStore.getState().setActiveBanner({ type: 'error', message })
@@ -2060,6 +2083,9 @@ export class AudioEngine {
     if (!this.micManager.hasActiveStream()) {
       this.disconnectMicNodes()
     }
+    if (!this.hasActiveCaptureIntent()) {
+      this.configureAudioSession('playback')
+    }
     this.updateActiveFlagAndPump()
   }
 
@@ -2067,6 +2093,7 @@ export class AudioEngine {
     this.init()
     const gen = ++this.tunerLeaseGen
     this.tunerLeaseActive = true
+    this.configureAudioSession('play-and-record')
     this.resetLiveTunerTelemetry()
     this.telemetry.liveTuner.active = true
     let leaseRequested = false
@@ -2088,6 +2115,9 @@ export class AudioEngine {
           if (!this.micManager.hasActiveStream()) {
             this.disconnectMicNodes()
           }
+          if (!this.hasActiveCaptureIntent()) {
+            this.configureAudioSession('playback')
+          }
         }
         return
       }
@@ -2096,6 +2126,9 @@ export class AudioEngine {
         this.resetLiveTunerTelemetry()
         if (!this.micManager.hasActiveStream()) {
           this.disconnectMicNodes()
+        }
+        if (!this.hasActiveCaptureIntent()) {
+          this.configureAudioSession('playback')
         }
         return
       }
@@ -2107,6 +2140,9 @@ export class AudioEngine {
           if (!this.micManager.hasActiveStream()) {
             this.disconnectMicNodes()
           }
+          if (!this.hasActiveCaptureIntent()) {
+            this.configureAudioSession('playback')
+          }
         }
         return
       }
@@ -2117,6 +2153,9 @@ export class AudioEngine {
       this.resetLiveTunerTelemetry()
       if (!this.micManager.hasActiveStream()) {
         this.disconnectMicNodes()
+      }
+      if (!this.hasActiveCaptureIntent()) {
+        this.configureAudioSession('playback')
       }
       const message = err instanceof Error ? err.message : 'Unable to start live pitch tuner.'
       useDawStore.getState().setActiveBanner({ type: 'error', message })
@@ -2139,6 +2178,9 @@ export class AudioEngine {
     this.micManager.releaseLease('tuner')
     if (!this.micManager.hasActiveStream()) {
       this.disconnectMicNodes()
+    }
+    if (!this.hasActiveCaptureIntent()) {
+      this.configureAudioSession('playback')
     }
     this.updateActiveFlagAndPump()
   }
@@ -2498,6 +2540,8 @@ export class AudioEngine {
       this.micManager.releaseLease('record')
       if (!this.micManager.hasActiveStream()) {
         this.disconnectMicNodes()
+      }
+      if (!this.hasActiveCaptureIntent()) {
         this.configureAudioSession('playback')
       }
 

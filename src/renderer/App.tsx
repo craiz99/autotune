@@ -405,7 +405,7 @@ export const App: React.FC = () => {
           break
         case 'toggle-tuner':
           if (modalOpen) return
-          audioEngine.unlockAudioSync()
+          audioEngine.unlockAudioSync(!store.isTunerOpen ? 'play-and-record' : 'playback')
           store.toggleTunerOpen()
           break
         case 'undo':
@@ -474,7 +474,7 @@ export const App: React.FC = () => {
       // Browser-only fallback for Shift+Cmd/Ctrl+T (Electron uses native Tools menu IPC)
       if (!window.intonApi && mod && e.shiftKey && key === 't') {
         e.preventDefault()
-        audioEngine.unlockAudioSync()
+        audioEngine.unlockAudioSync(!store.isTunerOpen ? 'play-and-record' : 'playback')
         store.toggleTunerOpen()
         return
       }
@@ -508,8 +508,9 @@ export const App: React.FC = () => {
       if (key === 'r' && !mod && !e.altKey && !e.shiftKey) {
         e.preventDefault()
         if (audioEngine.telemetry.isScrubbing) return
-        audioEngine.unlockAudioSync()
-        if (store.isRecording || store.isCountingIn) {
+        const stopping = store.isRecording || store.isCountingIn
+        audioEngine.unlockAudioSync(stopping ? 'playback' : 'play-and-record')
+        if (stopping) {
           void audioEngine.stopRecording()
         } else {
           void audioEngine.startRecording()
@@ -519,7 +520,7 @@ export const App: React.FC = () => {
 
       if (key === 't' && !mod && !e.altKey && !e.shiftKey) {
         e.preventDefault()
-        audioEngine.unlockAudioSync()
+        audioEngine.unlockAudioSync(!store.isTunerOpen ? 'play-and-record' : 'playback')
         store.toggleTunerOpen()
         return
       }
