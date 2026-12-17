@@ -30,7 +30,8 @@ export const TOOL_REGISTRY: readonly ToolMenuEntry[] = [
     mobileTestId: 'mobile-tool-item-tuner',
     isActive: (state) => state.isTunerOpen,
     onToggle: () => {
-      audioEngine.unlockAudioSync()
+      const opening = !useDawStore.getState().isTunerOpen
+      audioEngine.unlockAudioSync(opening ? 'play-and-record' : 'playback')
       useDawStore.getState().toggleTunerOpen()
     },
   },

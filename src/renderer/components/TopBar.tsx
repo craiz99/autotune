@@ -90,8 +90,9 @@ export const TopBar: React.FC<TopBarProps> = ({ timecodeRef, micMeterElsRef }) =
 
   const handleRecord = async (e: React.MouseEvent<HTMLButtonElement>) => {
     e.currentTarget.blur()
-    audioEngine.unlockAudioSync()
-    if (isRecording || isCountingIn) {
+    const stopping = isRecording || isCountingIn
+    audioEngine.unlockAudioSync(stopping ? 'playback' : 'play-and-record')
+    if (stopping) {
       await audioEngine.stopRecording()
     } else {
       await audioEngine.startRecording()
@@ -438,7 +439,7 @@ export const TopBar: React.FC<TopBarProps> = ({ timecodeRef, micMeterElsRef }) =
           aria-expanded={isMicPopoverOpen}
           onClick={(e) => {
             e.currentTarget.blur()
-            audioEngine.unlockAudioSync()
+            audioEngine.unlockAudioSync(!isMicPopoverOpen ? 'play-and-record' : 'playback')
             setMicPopoverOpen(!isMicPopoverOpen)
           }}
           className={`sw-btn ${isMicPopoverOpen ? 'sw-btn--active' : ''}`}

@@ -39,6 +39,33 @@ export function detectBluetoothHfp(
   return lowSampleRate || bluetoothName || highLatency
 }
 
+export type AudioSessionMode = 'auto' | 'playback' | 'play-and-record'
+
+export function setNavigatorAudioSessionType(sessionType: AudioSessionMode): void {
+  try {
+    const nav =
+      typeof navigator !== 'undefined'
+        ? (navigator as unknown as { audioSession?: { type: string } })
+        : null
+    if (nav?.audioSession && 'type' in nav.audioSession) {
+      if (nav.audioSession.type !== sessionType) {
+        nav.audioSession.type = sessionType
+      }
+    }
+  } catch {
+    // Ignore unsupported audioSession APIs
+  }
+}
+
+export function ensureCaptureAudioSession(): void {
+  setNavigatorAudioSessionType('play-and-record')
+}
+
+function isAudioSessionCategoryError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : typeof err === 'string' ? err : ''
+  return /audiosession/i.test(msg) && /compat|capture|category/i.test(msg)
+}
+
 export function detectIsIOSDevice(
   userAgent: string,
   platform: string,
@@ -232,6 +259,10 @@ export class MicInputManager {
     this.emitDiagnostics()
   }
 
+  hasAnyLease(): boolean {
+    return this.leases.size > 0
+  }
+
   hasActiveStream(): boolean {
     return (
       this.activeStream !== null &&
@@ -314,6 +345,7 @@ export class MicInputManager {
     if (needsLabelProbe && typeof navigator.mediaDevices.getUserMedia === 'function') {
       let probeStream: MediaStream | null = null
       try {
+        ensureCaptureAudioSession()
         probeStream = await navigator.mediaDevices.getUserMedia({
           audio: {
             echoCancellation: false,
@@ -327,6 +359,9 @@ export class MicInputManager {
         // Ignore probe failures so future retries can re-probe once hardware/permission recovers
       } finally {
         stopMediaStream(probeStream)
+        if (this.leases.size === 0 && !this.hasActiveStream()) {
+          setNavigatorAudioSessionType('playback')
+        }
       }
       rawDevices = await navigator.mediaDevices.enumerateDevices()
       audioInputs = rawDevices.filter((d) => d.kind === 'audioinput')
@@ -528,7 +563,18 @@ export class MicInputManager {
     const wantsExplicitDevice = Boolean(this.config.deviceId && this.config.deviceId !== 'default')
 
     const tryAcquire = async (constraints: MediaTrackConstraints): Promise<MediaStream> => {
-      return navigator.mediaDevices.getUserMedia({ audio: constraints })
+      ensureCaptureAudioSession()
+      try {
+        return await navigator.mediaDevices.getUserMedia({ audio: constraints })
+      } catch (err) {
+        if (isAudioSessionCategoryError(err)) {
+          // iOS Safari can reject capture if an earlier 'playback' category transition hadn't settled;
+          // reset to 'auto' so WebKit negotiates capture cleanly, then retry once.
+          setNavigatorAudioSessionType('auto')
+          return await navigator.mediaDevices.getUserMedia({ audio: constraints })
+        }
+        throw err
+      }
     }
 
     let stream: MediaStream | null = null

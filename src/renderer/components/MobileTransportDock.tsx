@@ -48,7 +48,7 @@ export const MobileTransportDock: React.FC<MobileTransportDockProps> = ({
 
   const handleRecord = async (e: React.MouseEvent<HTMLButtonElement>) => {
     e.currentTarget.blur()
-    audioEngine.unlockAudioSync()
+    audioEngine.unlockAudioSync(isBusyRecording ? 'playback' : 'play-and-record')
     if (isBusyRecording) {
       await audioEngine.stopRecording()
     } else {

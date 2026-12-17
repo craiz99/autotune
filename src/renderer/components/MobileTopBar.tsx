@@ -88,7 +88,7 @@ export const MobileTopBar: React.FC<MobileTopBarProps> = ({
 
   const handleRecord = async (e: React.MouseEvent<HTMLButtonElement>) => {
     e.currentTarget.blur()
-    audioEngine.unlockAudioSync()
+    audioEngine.unlockAudioSync(isBusyRecording ? 'playback' : 'play-and-record')
     if (isBusyRecording) {
       await audioEngine.stopRecording()
     } else {
@@ -275,7 +275,7 @@ export const MobileTopBar: React.FC<MobileTopBarProps> = ({
           aria-expanded={isMicPopoverOpen}
           onClick={(e) => {
             e.currentTarget.blur()
-            audioEngine.unlockAudioSync()
+            audioEngine.unlockAudioSync(!isMicPopoverOpen ? 'play-and-record' : 'playback')
             setMicPopoverOpen(!isMicPopoverOpen)
           }}
           className={`sw-btn ${isMicPopoverOpen ? 'sw-btn--active' : ''}`}
