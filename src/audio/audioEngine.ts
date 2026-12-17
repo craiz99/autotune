@@ -53,6 +53,26 @@ import {
   type WebSessionStorageAdapter,
 } from './webSessionStore'
 
+export const LIVE_TUNER_TRACE_CAPACITY = 720
+
+export interface LiveTunerTelemetry {
+  active: boolean
+  voiced: boolean
+  hz: number
+  midi440: number
+  confidence: number
+  rms: number
+  lastVoicedAtMs: number
+  lastVoicedHz: number
+  lastVoicedMidi440: number
+  /** Preallocated fixed-size circular ring buffer for ~3.5 s live scrolling pitch trace */
+  traceTimestamps: Float64Array
+  traceHz: Float32Array
+  traceVoiced: Uint8Array
+  traceWriteIdx: number
+  traceCount: number
+}
+
 export interface AudioTelemetry {
   playheadSec: number
   trackPeaks: Map<string, number>
@@ -62,6 +82,7 @@ export interface AudioTelemetry {
   inputChannelPeaks: number[]
   liveCentsDeviation: number | null
   liveDetectedNote: string
+  liveTuner: LiveTunerTelemetry
   liveRecordingPeaks: number[]
   liveRecordingStartSec: number
   liveRecordingDurationSec: number
@@ -125,6 +146,14 @@ interface ActiveAuditionVoice {
 
 type RecorderWorkletEvent =
   | { type: 'peaks'; channelCount: number; channelPeaks: number[] }
+  | {
+      type: 'pitch'
+      hz: number
+      midi440: number
+      confidence: number
+      voiced: boolean
+      rms: number
+    }
   | { type: 'chunk'; samples: Float32Array; peak: number }
   | { type: 'stopped' }
 
@@ -179,6 +208,22 @@ export class AudioEngine {
     inputChannelPeaks: [0, 0],
     liveCentsDeviation: null,
     liveDetectedNote: '--',
+    liveTuner: {
+      active: false,
+      voiced: false,
+      hz: 0,
+      midi440: Number.NaN,
+      confidence: 0,
+      rms: 0,
+      lastVoicedAtMs: 0,
+      lastVoicedHz: 0,
+      lastVoicedMidi440: Number.NaN,
+      traceTimestamps: new Float64Array(LIVE_TUNER_TRACE_CAPACITY),
+      traceHz: new Float32Array(LIVE_TUNER_TRACE_CAPACITY),
+      traceVoiced: new Uint8Array(LIVE_TUNER_TRACE_CAPACITY),
+      traceWriteIdx: 0,
+      traceCount: 0,
+    },
     liveRecordingPeaks: [],
     liveRecordingStartSec: 0,
     liveRecordingDurationSec: 0,
@@ -247,6 +292,8 @@ export class AudioEngine {
   private unsubscribePower: (() => void) | null = null
   private telemetryRafId: number | null = null
   private previewLeaseActive = false
+  private tunerLeaseActive = false
+  private tunerLeaseGen = 0
   private openOperationInFlight = false
   private sessionGen = 0
   private handledExternalRequestIds = new Set<string>()
@@ -635,6 +682,10 @@ export class AudioEngine {
     this.unsubscribePower?.()
     this.unsubscribePower = null
 
+    this.previewLeaseActive = false
+    this.tunerLeaseActive = false
+    this.tunerLeaseGen++
+    this.resetLiveTunerTelemetry()
     this.disconnectMicNodes()
     this.micManager.dispose()
     this.teardownAudioGraph()
@@ -1832,6 +1883,8 @@ export class AudioEngine {
   private attachMicStreamToGraph(stream: MediaStream): void {
     if (!this.ctx) return
     if (this.connectedMicStream === stream && this.recorderWorkletNode && this.micSourceNode) {
+      this.recorderWorkletNode.port.postMessage({ type: 'tuner', enabled: this.tunerLeaseActive })
+      this.telemetry.liveTuner.active = this.tunerLeaseActive
       return
     }
 
@@ -1857,6 +1910,7 @@ export class AudioEngine {
 
     const cfg = this.micManager.getConfig()
     workletNode.port.postMessage({ type: 'channel', channelMode: cfg.channelMode })
+    workletNode.port.postMessage({ type: 'tuner', enabled: this.tunerLeaseActive })
 
     micSource.connect(workletNode)
     workletNode.connect(silentSink)
@@ -1866,6 +1920,22 @@ export class AudioEngine {
     this.recorderWorkletNode = workletNode
     this.silentSinkGain = silentSink
     this.connectedMicStream = stream
+    this.telemetry.liveTuner.active = this.tunerLeaseActive
+  }
+
+  private resetLiveTunerTelemetry(): void {
+    const lt = this.telemetry.liveTuner
+    lt.active = false
+    lt.voiced = false
+    lt.hz = 0
+    lt.midi440 = Number.NaN
+    lt.confidence = 0
+    lt.rms = 0
+    lt.lastVoicedAtMs = 0
+    lt.lastVoicedHz = 0
+    lt.lastVoicedMidi440 = Number.NaN
+    lt.traceWriteIdx = 0
+    lt.traceCount = 0
   }
 
   private disconnectMicNodes(): void {
@@ -1892,6 +1962,7 @@ export class AudioEngine {
     this.silentSinkGain = null
     this.connectedMicStream = null
     this.telemetry.inputChannelPeaks = [0, 0]
+    this.resetLiveTunerTelemetry()
   }
 
   private handleRecorderWorkletMessage(msg: RecorderWorkletEvent): void {
@@ -1904,6 +1975,33 @@ export class AudioEngine {
         msg.channelPeaks,
         this.micManager.getConfig().channelMode,
       )
+      return
+    }
+
+    if (msg.type === 'pitch') {
+      if (!this.tunerLeaseActive) return
+      const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now()
+      const lt = this.telemetry.liveTuner
+      lt.active = true
+      lt.voiced = Boolean(msg.voiced)
+      lt.hz = msg.voiced && Number.isFinite(msg.hz) ? msg.hz : 0
+      lt.midi440 = msg.voiced && Number.isFinite(msg.midi440) ? msg.midi440 : Number.NaN
+      lt.confidence = Number.isFinite(msg.confidence) ? msg.confidence : 0
+      lt.rms = Number.isFinite(msg.rms) ? msg.rms : 0
+      if (lt.voiced && lt.hz > 0) {
+        lt.lastVoicedAtMs = nowMs
+        lt.lastVoicedHz = lt.hz
+        lt.lastVoicedMidi440 = lt.midi440
+      }
+
+      const writeIdx = lt.traceWriteIdx
+      lt.traceTimestamps[writeIdx] = nowMs
+      lt.traceHz[writeIdx] = lt.voiced ? lt.hz : 0
+      lt.traceVoiced[writeIdx] = lt.voiced ? 1 : 0
+      lt.traceWriteIdx = (writeIdx + 1) % LIVE_TUNER_TRACE_CAPACITY
+      if (lt.traceCount < LIVE_TUNER_TRACE_CAPACITY) {
+        lt.traceCount++
+      }
       return
     }
 
@@ -1959,6 +2057,86 @@ export class AudioEngine {
   releaseMicPreview(): void {
     this.previewLeaseActive = false
     this.micManager.releaseLease('preview')
+    if (!this.micManager.hasActiveStream()) {
+      this.disconnectMicNodes()
+    }
+    this.updateActiveFlagAndPump()
+  }
+
+  async acquireMicTuner(): Promise<void> {
+    this.init()
+    const gen = ++this.tunerLeaseGen
+    this.tunerLeaseActive = true
+    this.resetLiveTunerTelemetry()
+    this.telemetry.liveTuner.active = true
+    let leaseRequested = false
+    try {
+      const ctx = await this.ensureRunningContext()
+      if (gen !== this.tunerLeaseGen || !this.tunerLeaseActive) {
+        return
+      }
+      await this.ensureRecorderWorkletLoaded(ctx)
+      if (gen !== this.tunerLeaseGen || !this.tunerLeaseActive) {
+        return
+      }
+      leaseRequested = true
+      const stream = await this.micManager.acquireLease('tuner')
+      if (gen !== this.tunerLeaseGen || !this.tunerLeaseActive) {
+        if (!this.tunerLeaseActive) {
+          this.micManager.releaseLease('tuner')
+          this.resetLiveTunerTelemetry()
+          if (!this.micManager.hasActiveStream()) {
+            this.disconnectMicNodes()
+          }
+        }
+        return
+      }
+      if (!stream) {
+        this.tunerLeaseActive = false
+        this.resetLiveTunerTelemetry()
+        if (!this.micManager.hasActiveStream()) {
+          this.disconnectMicNodes()
+        }
+        return
+      }
+      this.attachMicStreamToGraph(stream)
+    } catch (err) {
+      if (gen !== this.tunerLeaseGen) {
+        if (leaseRequested && !this.tunerLeaseActive) {
+          this.micManager.releaseLease('tuner')
+          if (!this.micManager.hasActiveStream()) {
+            this.disconnectMicNodes()
+          }
+        }
+        return
+      }
+      this.tunerLeaseActive = false
+      if (leaseRequested) {
+        this.micManager.releaseLease('tuner')
+      }
+      this.resetLiveTunerTelemetry()
+      if (!this.micManager.hasActiveStream()) {
+        this.disconnectMicNodes()
+      }
+      const message = err instanceof Error ? err.message : 'Unable to start live pitch tuner.'
+      useDawStore.getState().setActiveBanner({ type: 'error', message })
+    } finally {
+      this.updateActiveFlagAndPump()
+    }
+  }
+
+  releaseMicTuner(): void {
+    this.tunerLeaseGen++
+    this.tunerLeaseActive = false
+    this.resetLiveTunerTelemetry()
+    if (this.recorderWorkletNode) {
+      try {
+        this.recorderWorkletNode.port.postMessage({ type: 'tuner', enabled: false })
+      } catch {
+        // Ignore if port already closed
+      }
+    }
+    this.micManager.releaseLease('tuner')
     if (!this.micManager.hasActiveStream()) {
       this.disconnectMicNodes()
     }
@@ -2797,6 +2975,7 @@ export class AudioEngine {
       state.isPlaying ||
       state.isRecording ||
       this.previewLeaseActive ||
+      this.tunerLeaseActive ||
       this.micManager.hasActiveStream()
     this.telemetry.isAudioActive = active
     if (active) {

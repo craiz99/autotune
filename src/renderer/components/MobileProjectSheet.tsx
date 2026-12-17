@@ -4,6 +4,7 @@ import type { WebAutosaveStatus } from '../../audio/webSessionStore'
 import { NOTE_NAMES, SCALE_DEFINITIONS } from '../../shared/musicTheory'
 import type { NoteClass, ScaleId, TimeSignature } from '../../shared/types'
 import { useDawStore } from '../../store/dawStore'
+import { TOOL_REGISTRY } from './ToolsMenu'
 
 export interface MobileProjectSheetProps {
   isOpen: boolean
@@ -19,6 +20,7 @@ export const MobileProjectSheet: React.FC<MobileProjectSheetProps> = ({ isOpen, 
   const countInEnabled = useDawStore((s) => s.project.countInEnabled)
   const isRecording = useDawStore((s) => s.isRecording)
   const isCountingIn = useDawStore((s) => s.isCountingIn)
+  const isTunerOpen = useDawStore((s) => s.isTunerOpen)
 
   const setBpm = useDawStore((s) => s.setBpm)
   const setTimeSignature = useDawStore((s) => s.setTimeSignature)
@@ -275,6 +277,79 @@ export const MobileProjectSheet: React.FC<MobileProjectSheetProps> = ({ isOpen, 
           >
             {countInEnabled ? '● COUNT-IN ON' : '○ COUNT-IN OFF'}
           </button>
+        </div>
+
+        {/* Live Vocal & Studio Tools */}
+        <div
+          className="flex flex-col gap-1.5 pt-2.5 border-t"
+          style={{ borderColor: 'var(--bg-subtle)' }}
+        >
+          <span
+            style={{
+              fontSize: '8.5px',
+              fontWeight: 700,
+              letterSpacing: '0.09em',
+              color: 'var(--ink-muted)',
+            }}
+          >
+            TOOLS
+          </span>
+          {(() => {
+            const snapshot = useDawStore.getState()
+            void isTunerOpen
+            return TOOL_REGISTRY.map((entry) => {
+              const active = entry.isActive(snapshot)
+              return (
+                <button
+                  key={entry.id}
+                  type="button"
+                  data-testid={entry.mobileTestId}
+                  aria-pressed={active}
+                  onClick={() => {
+                    entry.onToggle()
+                    onClose()
+                  }}
+                  className="w-full flex items-center justify-between gap-2 px-3 py-2 rounded-[2px] border text-left cursor-pointer"
+                  style={{
+                    backgroundColor: active ? 'var(--bg-subtle)' : 'var(--bg-canvas)',
+                    borderColor: active ? 'var(--border-strong)' : 'var(--border-hairline)',
+                  }}
+                >
+                  <div className="min-w-0 flex flex-col gap-0.5">
+                    <span
+                      style={{
+                        fontSize: '10.5px',
+                        fontWeight: 700,
+                        letterSpacing: '0.04em',
+                        color: 'var(--ink-primary)',
+                      }}
+                    >
+                      {entry.label.toUpperCase()}
+                    </span>
+                    <span
+                      className="truncate"
+                      style={{ fontSize: '9.5px', color: 'var(--ink-muted)' }}
+                    >
+                      {entry.description}
+                    </span>
+                  </div>
+                  <span
+                    className="px-1.5 py-0.5 rounded-[2px] shrink-0"
+                    style={{
+                      fontSize: '8.5px',
+                      fontWeight: 700,
+                      letterSpacing: '0.07em',
+                      backgroundColor: active ? 'var(--accent-green)' : 'var(--bg-surface)',
+                      color: active ? 'var(--bg-surface)' : 'var(--ink-muted)',
+                      border: active ? '1px solid var(--accent-green)' : '1px solid var(--border-hairline)',
+                    }}
+                  >
+                    {active ? 'ON' : 'OFF'}
+                  </span>
+                </button>
+              )
+            })
+          })()}
         </div>
 
         {/* File & Session Actions */}

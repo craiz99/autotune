@@ -264,6 +264,23 @@ export interface ImportedAudioFilePayload {
   data: ArrayBuffer
 }
 
+export type TunerScaleMode = 'chromatic' | 'key'
+
+export type TunerFeelMode = 'fast' | 'smooth'
+
+export type TunerIntonationStatus = 'flat' | 'in-tune' | 'sharp'
+
+export interface LivePitchFrame {
+  /** Detected fundamental frequency in Hz; 0 when unvoiced */
+  hz: number
+  /** Continuous MIDI note relative to A4 = 440 Hz; NaN when unvoiced */
+  midi440: number
+  /** 0..1 voicing periodicity confidence */
+  confidence: number
+  voiced: boolean
+  rms: number
+}
+
 export type MenuAction =
   | 'new-project'
   | 'new-vocal-layer'
@@ -274,6 +291,7 @@ export type MenuAction =
   | 'import-audio'
   | 'export-wav'
   | 'load-demo'
+  | 'toggle-tuner'
   | 'undo'
   | 'redo'
 

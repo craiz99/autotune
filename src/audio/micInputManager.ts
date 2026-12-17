@@ -7,7 +7,7 @@ import type {
   MicPermissionStatus,
 } from '../shared/types'
 
-export type MicLeaseKind = 'preview' | 'record'
+export type MicLeaseKind = 'preview' | 'record' | 'tuner'
 
 const STORAGE_KEY = 'inton.audioInputConfig.v1'
 const BLUETOOTH_LABEL_REGEX = /airpods|bluetooth|hands-free|headset|wh-1000|bose|beats|buds/i

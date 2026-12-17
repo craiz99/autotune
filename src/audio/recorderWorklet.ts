@@ -3,6 +3,8 @@
  * Compiled standalone by esbuild to `/worklets/recorderWorklet.js`.
  */
 
+import { LivePitchTracker } from '../dsp/livePitchTracker'
+
 declare abstract class AudioWorkletProcessor {
   readonly port: MessagePort
   constructor(options?: AudioWorkletNodeOptions)
@@ -25,11 +27,13 @@ type RecorderWorkletCommand =
   | { type: 'start'; startAudioTime: number }
   | { type: 'stop' }
   | { type: 'channel'; channelMode: string }
+  | { type: 'tuner'; enabled: boolean }
 
 const CHUNK_SIZE = 4096
 
 class IntonRecorderProcessor extends AudioWorkletProcessor {
   private recording = false
+  private tunerEnabled = false
   private startAudioTime = 0
   private channelMode = 'ch1'
 
@@ -40,6 +44,9 @@ class IntonRecorderProcessor extends AudioWorkletProcessor {
   private channelPeaks: number[] = []
   private peakSampleCount = 0
 
+  private readonly pitchTracker = new LivePitchTracker(sampleRate)
+  private tunerScratch = new Float32Array(128)
+
   constructor() {
     super()
     this.port.onmessage = (event: MessageEvent<RecorderWorkletCommand>) => {
@@ -47,7 +54,16 @@ class IntonRecorderProcessor extends AudioWorkletProcessor {
       if (!msg || typeof msg !== 'object') return
 
       if (msg.type === 'channel' && typeof msg.channelMode === 'string') {
-        this.channelMode = msg.channelMode
+        if (this.channelMode !== msg.channelMode) {
+          this.channelMode = msg.channelMode
+          this.pitchTracker.reset()
+        }
+      } else if (msg.type === 'tuner') {
+        const nextEnabled = Boolean(msg.enabled)
+        if (this.tunerEnabled !== nextEnabled) {
+          this.tunerEnabled = nextEnabled
+          this.pitchTracker.reset()
+        }
       } else if (msg.type === 'start') {
         this.recording = true
         this.startAudioTime =
@@ -149,6 +165,26 @@ class IntonRecorderProcessor extends AudioWorkletProcessor {
         this.channelPeaks[ch] = 0
       }
       this.peakSampleCount = 0
+    }
+
+    if (this.tunerEnabled) {
+      if (this.tunerScratch.length < blockSize) {
+        this.tunerScratch = new Float32Array(blockSize)
+      }
+      const scratch = this.tunerScratch
+      for (let i = 0; i < blockSize; i++) {
+        scratch[i] = this.sampleForMode(input, i)
+      }
+      this.pitchTracker.pushSamples(scratch, blockSize, (frame) => {
+        this.port.postMessage({
+          type: 'pitch',
+          hz: frame.hz,
+          midi440: frame.midi440,
+          confidence: frame.confidence,
+          voiced: frame.voiced,
+          rms: frame.rms,
+        })
+      })
     }
 
     if (this.recording) {
