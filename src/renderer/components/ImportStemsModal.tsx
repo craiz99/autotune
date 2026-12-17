@@ -1,10 +1,14 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react'
 import { audioEngine } from '../../audio/audioEngine'
+import {
+  MAX_AUDIO_IMPORT_BATCH_BYTES,
+  MAX_AUDIO_IMPORT_BATCH_FILES,
+  MAX_AUDIO_IMPORT_BYTES,
+} from '../../shared/projectAudio'
 import { classifyStemFilename } from '../../shared/stemClassifier'
 import { isAllowedExternalUrl, RECOMMENDED_STEM_TOOLS } from '../../shared/stemTools'
 import type { TrackKind } from '../../shared/types'
 import { useDawStore } from '../../store/dawStore'
-import { MAX_IMPORT_BYTES } from '../utils/importAudio'
 
 interface StagedStemFile {
   id: string
@@ -13,8 +17,6 @@ interface StagedStemFile {
   kind: TrackKind
   arrayBuffer: ArrayBuffer
 }
-
-const MAX_STAGED_FILES = 16
 
 function formatFileSize(bytes: number): string {
   if (bytes >= 1024 * 1024) {
@@ -34,22 +36,45 @@ export const ImportStemsModal: React.FC = () => {
   const fileInputRef = useRef<HTMLInputElement | null>(null)
   const chooseBtnRef = useRef<HTMLButtonElement | null>(null)
   const stageSeqRef = useRef(0)
+  const stagingGenRef = useRef(0)
+  const pendingReadsRef = useRef(0)
+  const stagedFilesRef = useRef<StagedStemFile[]>([])
 
   const [stagedFiles, setStagedFiles] = useState<StagedStemFile[]>([])
   const [isDraggingOver, setIsDraggingOver] = useState(false)
+  const [isStaging, setIsStaging] = useState(false)
   const [isImporting, setIsImporting] = useState(false)
   const [errorText, setErrorText] = useState<string | null>(null)
   const [showToolsGuide, setShowToolsGuide] = useState(true)
 
   const isBusy = isImporting || isRecording || isCountingIn
 
+  const updateStagedFiles = useCallback(
+    (updater: (prev: StagedStemFile[]) => StagedStemFile[]) => {
+      setStagedFiles((prev) => {
+        const next = updater(prev)
+        stagedFilesRef.current = next
+        return next
+      })
+    },
+    [],
+  )
+
+  const invalidateStaging = useCallback(() => {
+    stagingGenRef.current += 1
+    pendingReadsRef.current = 0
+    setIsStaging(false)
+  }, [])
+
   const closeModal = useCallback(() => {
     if (isImporting) return
+    invalidateStaging()
+    stagedFilesRef.current = []
     setStagedFiles([])
     setErrorText(null)
     setIsDraggingOver(false)
     setImportModalOpen(false)
-  }, [isImporting, setImportModalOpen])
+  }, [invalidateStaging, isImporting, setImportModalOpen])
 
   useEffect(() => {
     if (isOpen) {
@@ -59,9 +84,19 @@ export const ImportStemsModal: React.FC = () => {
         chooseBtnRef.current?.focus()
       })
     } else {
+      invalidateStaging()
+      stagedFilesRef.current = []
       setStagedFiles([])
     }
-  }, [isOpen])
+  }, [isOpen, invalidateStaging])
+
+  useEffect(() => {
+    return () => {
+      stagingGenRef.current += 1
+      pendingReadsRef.current = 0
+      stagedFilesRef.current = []
+    }
+  }, [])
 
   useEffect(() => {
     if (!isOpen) return
@@ -101,62 +136,120 @@ export const ImportStemsModal: React.FC = () => {
   }, [isOpen, isImporting, closeModal])
 
   const appendStagedPayloads = useCallback(
-    (incoming: readonly { name: string; data: ArrayBuffer }[]) => {
-      if (incoming.length === 0) return
-      setStagedFiles((prev) => {
-        const remaining = Math.max(0, MAX_STAGED_FILES - prev.length)
-        if (remaining === 0) {
-          setErrorText(`Maximum ${MAX_STAGED_FILES} files can be staged at once.`)
-          return prev
+    (incoming: readonly { name: string; data: ArrayBuffer }[], extraWarnings: string[] = []) => {
+      if (incoming.length === 0) {
+        if (extraWarnings.length > 0) {
+          setErrorText(extraWarnings.join('; '))
         }
-        const toAdd = incoming.slice(0, remaining).map((item) => {
+        return
+      }
+
+      const warnings = [...extraWarnings]
+      updateStagedFiles((prev) => {
+        let totalBytes = prev.reduce((sum, f) => sum + f.sizeBytes, 0)
+        const next = [...prev]
+        let hitFileCap = false
+
+        for (const item of incoming) {
+          if (next.length >= MAX_AUDIO_IMPORT_BATCH_FILES) {
+            hitFileCap = true
+            break
+          }
+          if (item.data.byteLength > MAX_AUDIO_IMPORT_BYTES) {
+            warnings.push(`${item.name}: exceeds 500 MB limit`)
+            continue
+          }
+          if (totalBytes + item.data.byteLength > MAX_AUDIO_IMPORT_BATCH_BYTES) {
+            warnings.push(`${item.name}: batch exceeds 1 GB total limit`)
+            continue
+          }
           stageSeqRef.current += 1
-          return {
+          totalBytes += item.data.byteLength
+          next.push({
             id: `staged-${stageSeqRef.current}`,
             name: item.name,
             sizeBytes: item.data.byteLength,
             kind: classifyStemFilename(item.name),
             arrayBuffer: item.data,
-          }
-        })
-        if (incoming.length > remaining) {
-          setErrorText(`Added ${remaining} files (max ${MAX_STAGED_FILES} per import).`)
-        } else {
-          setErrorText(null)
+          })
         }
-        return [...prev, ...toAdd]
+
+        if (hitFileCap) {
+          warnings.push(`Maximum ${MAX_AUDIO_IMPORT_BATCH_FILES} files can be staged at once`)
+        }
+        return next
       })
+
+      setErrorText(warnings.length > 0 ? warnings.join('; ') : null)
     },
-    [],
+    [updateStagedFiles],
   )
 
   const stageBrowserFiles = useCallback(
     async (fileList: readonly File[]) => {
-      if (fileList.length === 0) return
-      const valid: { name: string; data: ArrayBuffer }[] = []
-      const warnings: string[] = []
+      if (fileList.length === 0 || isBusy) return
+      const gen = stagingGenRef.current
+      pendingReadsRef.current += 1
+      setIsStaging(true)
 
-      for (const file of fileList) {
-        if (file.size > MAX_IMPORT_BYTES) {
-          warnings.push(`${file.name} exceeds 500 MB limit`)
-          continue
-        }
-        try {
-          const data = await file.arrayBuffer()
-          valid.push({ name: file.name, data })
-        } catch {
-          warnings.push(`Could not read ${file.name}`)
-        }
-      }
+      try {
+        // Subtract already-staged files and bytes before allocating any ArrayBuffers
+        const current = stagedFilesRef.current
+        let remainingFiles = Math.max(0, MAX_AUDIO_IMPORT_BATCH_FILES - current.length)
+        let remainingBytes = Math.max(
+          0,
+          MAX_AUDIO_IMPORT_BATCH_BYTES - current.reduce((sum, f) => sum + f.sizeBytes, 0),
+        )
 
-      if (valid.length > 0) {
-        appendStagedPayloads(valid)
-      }
-      if (warnings.length > 0) {
-        setErrorText(warnings.join('; '))
+        const valid: { name: string; data: ArrayBuffer }[] = []
+        const warnings: string[] = []
+        let skippedForCount = 0
+
+        for (const file of fileList) {
+          if (gen !== stagingGenRef.current) return
+          if (remainingFiles <= 0) {
+            skippedForCount += 1
+            continue
+          }
+          if (file.size > MAX_AUDIO_IMPORT_BYTES) {
+            warnings.push(`${file.name}: exceeds 500 MB limit`)
+            continue
+          }
+          if (file.size > remainingBytes) {
+            warnings.push(`${file.name}: batch exceeds 1 GB total limit`)
+            continue
+          }
+
+          remainingFiles -= 1
+          remainingBytes -= file.size
+
+          try {
+            const data = await file.arrayBuffer()
+            if (gen !== stagingGenRef.current) return
+            valid.push({ name: file.name, data })
+          } catch {
+            remainingFiles += 1
+            remainingBytes += file.size
+            if (gen !== stagingGenRef.current) return
+            warnings.push(`Could not read ${file.name}`)
+          }
+        }
+
+        if (gen !== stagingGenRef.current) return
+        if (skippedForCount > 0) {
+          warnings.push(
+            `Skipped ${skippedForCount} file${skippedForCount === 1 ? '' : 's'} (max ${MAX_AUDIO_IMPORT_BATCH_FILES} per import)`,
+          )
+        }
+        appendStagedPayloads(valid, warnings)
+      } finally {
+        if (gen === stagingGenRef.current) {
+          pendingReadsRef.current = Math.max(0, pendingReadsRef.current - 1)
+          setIsStaging(pendingReadsRef.current > 0)
+        }
       }
     },
-    [appendStagedPayloads],
+    [appendStagedPayloads, isBusy],
   )
 
   const handleChooseFiles = async () => {
@@ -164,8 +257,12 @@ export const ImportStemsModal: React.FC = () => {
     setErrorText(null)
 
     if (window.intonApi?.openAudioFileDialog) {
+      const gen = stagingGenRef.current
+      pendingReadsRef.current += 1
+      setIsStaging(true)
       try {
         const res = await window.intonApi.openAudioFileDialog()
+        if (gen !== stagingGenRef.current) return
         if (!res || res.canceled) return
         if (res.error) {
           setErrorText(res.error)
@@ -177,14 +274,16 @@ export const ImportStemsModal: React.FC = () => {
             : res.name && res.data
               ? [{ name: res.name, data: res.data }]
               : []
-        if (payloads.length > 0) {
-          appendStagedPayloads(payloads)
-        }
-        if (res.warning) {
-          setErrorText(res.warning)
-        }
+        const extraWarnings = res.warning ? [res.warning] : []
+        appendStagedPayloads(payloads, extraWarnings)
       } catch (err) {
+        if (gen !== stagingGenRef.current) return
         setErrorText(err instanceof Error ? err.message : 'Failed to open audio file dialog.')
+      } finally {
+        if (gen === stagingGenRef.current) {
+          pendingReadsRef.current = Math.max(0, pendingReadsRef.current - 1)
+          setIsStaging(pendingReadsRef.current > 0)
+        }
       }
       return
     }
@@ -192,10 +291,19 @@ export const ImportStemsModal: React.FC = () => {
     fileInputRef.current?.click()
   }
 
+  const handleClearStaged = () => {
+    if (isImporting) return
+    invalidateStaging()
+    stagedFilesRef.current = []
+    setStagedFiles([])
+    setErrorText(null)
+  }
+
   const handleConfirmImport = async () => {
-    if (isBusy || stagedFiles.length === 0) return
+    if (isBusy || isStaging || stagedFiles.length === 0) return
     setIsImporting(true)
     setErrorText(null)
+    const expectedSessionGen = audioEngine.getSessionGeneration()
     try {
       audioEngine.unlockAudioSync()
       const res = await audioEngine.importAudioBuffers(
@@ -204,8 +312,18 @@ export const ImportStemsModal: React.FC = () => {
           arrayBuffer: f.arrayBuffer,
           kind: f.kind,
         })),
+        { expectedSessionGen },
       )
+      if (res.aborted) {
+        invalidateStaging()
+        stagedFilesRef.current = []
+        setStagedFiles([])
+        setImportModalOpen(false)
+        return
+      }
       if (res.importedCount > 0) {
+        invalidateStaging()
+        stagedFilesRef.current = []
         setStagedFiles([])
         setImportModalOpen(false)
       } else if (res.failed.length > 0) {
@@ -347,7 +465,7 @@ export const ImportStemsModal: React.FC = () => {
                 color: 'var(--ink-secondary)',
               }}
             >
-              Drop or select multiple stems at once (MP3 · WAV · M4A · AIFF · FLAC · OGG).
+              Drop or select up to {MAX_AUDIO_IMPORT_BATCH_FILES} stems (MP3 · WAV · M4A · AIFF · FLAC · OGG).
               <br />
               Vocals &amp; backing tracks are auto-detected — Pitch Correction stays OFF until enabled.
             </p>
@@ -385,9 +503,10 @@ export const ImportStemsModal: React.FC = () => {
               <button
                 type="button"
                 disabled={isImporting}
+                data-testid="import-staged-clear"
                 className="sw-btn sw-btn--compact"
                 style={{ fontSize: '9px', padding: '0 6px' }}
-                onClick={() => setStagedFiles([])}
+                onClick={handleClearStaged}
               >
                 CLEAR
               </button>
@@ -438,7 +557,7 @@ export const ImportStemsModal: React.FC = () => {
                         className={`sw-segmented__item ${item.kind === 'vocal' ? 'is-active' : ''}`}
                         style={{ padding: '0 6px', fontSize: '9px', height: 22 }}
                         onClick={() =>
-                          setStagedFiles((prev) =>
+                          updateStagedFiles((prev) =>
                             prev.map((f) => (f.id === item.id ? { ...f, kind: 'vocal' } : f)),
                           )
                         }
@@ -453,7 +572,7 @@ export const ImportStemsModal: React.FC = () => {
                         className={`sw-segmented__item ${item.kind === 'backing' ? 'is-active' : ''}`}
                         style={{ padding: '0 6px', fontSize: '9px', height: 22 }}
                         onClick={() =>
-                          setStagedFiles((prev) =>
+                          updateStagedFiles((prev) =>
                             prev.map((f) => (f.id === item.id ? { ...f, kind: 'backing' } : f)),
                           )
                         }
@@ -467,7 +586,7 @@ export const ImportStemsModal: React.FC = () => {
                       disabled={isImporting}
                       aria-label={`Remove ${item.name}`}
                       onClick={() =>
-                        setStagedFiles((prev) => prev.filter((f) => f.id !== item.id))
+                        updateStagedFiles((prev) => prev.filter((f) => f.id !== item.id))
                       }
                       className="sw-btn sw-btn--compact"
                       style={{ width: 22, height: 22, padding: 0 }}
@@ -628,16 +747,18 @@ export const ImportStemsModal: React.FC = () => {
           </button>
           <button
             type="button"
-            disabled={isBusy || stagedFiles.length === 0}
+            disabled={isBusy || isStaging || stagedFiles.length === 0}
             data-testid="import-modal-confirm"
             className="sw-btn sw-btn--primary"
             onClick={() => void handleConfirmImport()}
           >
             {isImporting
               ? 'DECODING…'
-              : stagedFiles.length > 0
-                ? `IMPORT ${stagedFiles.length} TRACK${stagedFiles.length === 1 ? '' : 'S'} →`
-                : 'IMPORT →'}
+              : isStaging
+                ? 'READING…'
+                : stagedFiles.length > 0
+                  ? `IMPORT ${stagedFiles.length} TRACK${stagedFiles.length === 1 ? '' : 'S'} →`
+                  : 'IMPORT →'}
           </button>
         </div>
       </div>

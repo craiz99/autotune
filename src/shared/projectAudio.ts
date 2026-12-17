@@ -2,6 +2,9 @@ import type { Clip, Project, Track } from './types'
 
 export const DESKTOP_ARCHIVE_BYTES = 1536 * 1024 * 1024
 export const WEB_ARCHIVE_BYTES = 512 * 1024 * 1024
+export const MAX_AUDIO_IMPORT_BYTES = 500 * 1024 * 1024 // 500 MB per file
+export const MAX_AUDIO_IMPORT_BATCH_FILES = 16
+export const MAX_AUDIO_IMPORT_BATCH_BYTES = 1024 * 1024 * 1024 // 1 GB total batch
 
 export function validateClipAudio(track: Track, clip: Clip, duration: number | undefined): void {
   const label = `Track "${track.name}", clip "${clip.name}"`

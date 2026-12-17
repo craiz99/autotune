@@ -686,6 +686,100 @@ test('End-to-end Electron multi-file MP3 stem import, auto-classification, track
     }
     expect(foundSync).toBe(true)
 
+    // Decode exported MP3 in Chromium Web Audio and verify stereo channels, duration, and both stems' energy
+    const mp3Analysis = await page.evaluate(async (rawBytes: number[]) => {
+      const ctx = new AudioContext()
+      try {
+        const u8 = new Uint8Array(rawBytes)
+        const decoded = await ctx.decodeAudioData(u8.buffer.slice(0))
+        const sr = decoded.sampleRate
+        const start = Math.floor(0.3 * sr)
+        const end = Math.min(decoded.length, Math.floor(1.7 * sr))
+        const len = Math.max(1, end - start)
+
+        // Normalized single-bin DFT magnitude via Goertzel algorithm
+        const toneMag = (samples: Float32Array, freqHz: number): number => {
+          const omega = (2 * Math.PI * freqHz) / sr
+          const coeff = 2 * Math.cos(omega)
+          let s1 = 0
+          let s2 = 0
+          for (let i = start; i < end; i++) {
+            const s0 = samples[i] + coeff * s1 - s2
+            s2 = s1
+            s1 = s0
+          }
+          const power = s1 * s1 + s2 * s2 - coeff * s1 * s2
+          return (2 * Math.sqrt(Math.max(0, power))) / len
+        }
+
+        const chL = decoded.getChannelData(0)
+        const chR = decoded.numberOfChannels >= 2 ? decoded.getChannelData(1) : chL
+
+        let peakL = 0
+        let peakR = 0
+        let nonFinite = 0
+        for (let i = 0; i < decoded.length; i++) {
+          if (!Number.isFinite(chL[i]) || !Number.isFinite(chR[i])) nonFinite++
+          const aL = Math.abs(chL[i])
+          const aR = Math.abs(chR[i])
+          if (aL > peakL) peakL = aL
+          if (aR > peakR) peakR = aR
+        }
+
+        const bandPeak = (samples: Float32Array, minHz: number, maxHz: number, stepHz = 0.5): number => {
+          let best = 0
+          for (let f = minHz; f <= maxHz + 1e-6; f += stepHz) {
+            const m = toneMag(samples, f)
+            if (m > best) best = m
+          }
+          return best
+        }
+
+        return {
+          numberOfChannels: decoded.numberOfChannels,
+          duration: decoded.duration,
+          peakL,
+          peakR,
+          nonFinite,
+          // Vocal stem (59.55 MIDI -> ~258.6 Hz @ 55% strength, with formant energy at 3x ~776 Hz)
+          vocalF0L: bandPeak(chL, 254, 263),
+          vocalF0R: bandPeak(chR, 254, 263),
+          vocalFormantL: bandPeak(chL, 760, 792, 1.0),
+          vocalFormantR: bandPeak(chR, 760, 792, 1.0),
+          // Backing stem: L = 130.81 Hz (C3), R = 196.00 Hz (G3), off-band reference = 165.00 Hz
+          backingL_130: toneMag(chL, 130.81),
+          backingL_196: toneMag(chL, 196.0),
+          backingR_130: toneMag(chR, 130.81),
+          backingR_196: toneMag(chR, 196.0),
+          noiseL: toneMag(chL, 165.0),
+          noiseR: toneMag(chR, 165.0),
+        }
+      } finally {
+        await ctx.close().catch(() => undefined)
+      }
+    }, Array.from(mp3Bytes))
+
+    console.log('[e2e] decoded MP3 analysis:', JSON.stringify(mp3Analysis))
+    expect(mp3Analysis.numberOfChannels).toBe(2)
+    // 2.0s stems + 1.5s reverb tail -> ~3.5s
+    expect(mp3Analysis.duration).toBeGreaterThan(3.0)
+    expect(mp3Analysis.duration).toBeLessThan(4.2)
+    expect(mp3Analysis.nonFinite).toBe(0)
+    expect(mp3Analysis.peakL).toBeGreaterThan(0.1)
+    expect(mp3Analysis.peakR).toBeGreaterThan(0.1)
+
+    // Both stems present in the stereo MP3 mix:
+    // 1. Vocal stem fundamental + formant harmonic strong on both channels
+    expect(mp3Analysis.vocalF0L).toBeGreaterThan(Math.max(0.02, mp3Analysis.noiseL * 5))
+    expect(mp3Analysis.vocalF0R).toBeGreaterThan(Math.max(0.02, mp3Analysis.noiseR * 5))
+    expect(mp3Analysis.vocalFormantL).toBeGreaterThan(Math.max(0.05, mp3Analysis.noiseL * 10))
+    expect(mp3Analysis.vocalFormantR).toBeGreaterThan(Math.max(0.05, mp3Analysis.noiseR * 10))
+    // 2. Stereo backing stem: 130.81 Hz dominant on Left, 196.00 Hz dominant on Right
+    expect(mp3Analysis.backingL_130).toBeGreaterThan(Math.max(0.02, mp3Analysis.noiseL * 5))
+    expect(mp3Analysis.backingL_130).toBeGreaterThan(mp3Analysis.backingL_196 * 3)
+    expect(mp3Analysis.backingR_196).toBeGreaterThan(Math.max(0.02, mp3Analysis.noiseR * 5))
+    expect(mp3Analysis.backingR_196).toBeGreaterThan(mp3Analysis.backingR_130 * 3)
+
     expect(pageErrors).toEqual([])
     expect(consoleErrors).toEqual([])
   } finally {

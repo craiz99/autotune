@@ -11,12 +11,14 @@ import type {
   ImportedAudioFilePayload,
   OpenProjectResult,
 } from '../shared/types'
-import { DESKTOP_ARCHIVE_BYTES as MAX_PROJECT_FILE_BYTES } from '../shared/projectAudio'
+import {
+  DESKTOP_ARCHIVE_BYTES as MAX_PROJECT_FILE_BYTES,
+  MAX_AUDIO_IMPORT_BATCH_BYTES,
+  MAX_AUDIO_IMPORT_BATCH_FILES,
+  MAX_AUDIO_IMPORT_BYTES,
+} from '../shared/projectAudio'
 import { createStoreZip, readStoreZip } from '../shared/zipStore'
 
-const MAX_AUDIO_IMPORT_BYTES = 500 * 1024 * 1024 // 500 MB per file
-const MAX_AUDIO_IMPORT_BATCH_FILES = 16
-const MAX_AUDIO_IMPORT_BATCH_BYTES = 1024 * 1024 * 1024 // 1 GB total batch
 const MAX_ASSET_BYTES = 500 * 1024 * 1024 // 500 MB
 const MAX_PROJECT_JSON_BYTES = 16 * 1024 * 1024 // 16 MB
 const MAX_REQUIRED_ASSETS = 1024
