@@ -311,6 +311,44 @@ test('End-to-end Electron fake-mic recording, subtle pitch correction, added vib
     await page.getByTestId('btn-mic').click()
     await expect(page.getByTestId('mic-popover')).toBeHidden()
 
+    // 2e. Open scalable TOOLS menu -> launch Live Pitch Tuner -> verify real fake-mic C4 −45¢ detection
+    await page.getByTestId('btn-tools').click()
+    await expect(page.getByTestId('tools-menu')).toBeVisible()
+    await page.getByTestId('tool-item-tuner').click()
+    await expect(page.getByTestId('tools-menu')).toBeHidden()
+    await expect(page.getByTestId('live-tuner-panel')).toBeVisible()
+
+    // Wait for AudioWorklet streaming FFT-YIN tracker to lock onto the fake-mic C4 −45¢ vowel (~254.9 Hz)
+    await expect(page.getByTestId('tuner-note')).toHaveText('C4', { timeout: 6000 })
+    await expect(page.getByTestId('tuner-status')).toHaveText('FLAT', { timeout: 4000 })
+
+    // Allow stabilized numeric cents readout to settle for ~250 ms and verify −45 ± 5¢ & ~255 Hz
+    await page.waitForTimeout(300)
+    const liveCentsRaw = await page.getByTestId('tuner-cents').innerText()
+    const parsedLiveCents = Number(liveCentsRaw.replace('−', '-').replace('¢', '').trim())
+    expect(Number.isFinite(parsedLiveCents)).toBe(true)
+    expect(Math.abs(parsedLiveCents - -45)).toBeLessThanOrEqual(5)
+
+    const liveHzRaw = await page.getByTestId('tuner-hz').innerText()
+    const parsedLiveHz = Number(liveHzRaw.replace('Hz', '').trim())
+    expect(parsedLiveHz).toBeGreaterThan(250)
+    expect(parsedLiveHz).toBeLessThan(260)
+
+    // Exercise CHR/KEY, FAST/SMOOTH, and A4 calibration controls cleanly
+    await page.getByTestId('tuner-mode-key').click()
+    await expect(page.getByTestId('tuner-mode-key')).toHaveAttribute('aria-pressed', 'true')
+    await page.getByTestId('tuner-mode-chr').click()
+    await expect(page.getByTestId('tuner-mode-chr')).toHaveAttribute('aria-pressed', 'true')
+    await page.getByTestId('tuner-feel-smooth').click()
+    await expect(page.getByTestId('tuner-feel-smooth')).toHaveAttribute('aria-pressed', 'true')
+    await page.getByTestId('tuner-feel-fast').click()
+    await expect(page.getByTestId('tuner-feel-fast')).toHaveAttribute('aria-pressed', 'true')
+    await page.getByTestId('tuner-ref-a4-inc').click()
+    await expect(page.getByTestId('tuner-ref-a4')).toHaveText('A4 441')
+    await page.getByTestId('tuner-ref-a4').dblclick()
+    await expect(page.getByTestId('tuner-ref-a4')).toHaveText('A4 440')
+    await page.screenshot({ path: join(screenshotDir, 'e2e_live_tuner.png') })
+
     // 3. Reset to a clean project by clearing demo clips so Track 1 starts completely empty at t=0
     await electronApp.evaluate(({ dialog }) => {
       dialog.showMessageBox = (async () => ({ response: 0, checkboxChecked: false })) as typeof dialog.showMessageBox
@@ -334,12 +372,19 @@ test('End-to-end Electron fake-mic recording, subtle pitch correction, added vib
       await countInBtn.click()
     }
 
-    // 4. Record from fake-mic (-45c C4 vocal WAV) for ~1.8s via real AudioWorklet
+    // 4. Record from fake-mic (-45c C4 vocal WAV) for ~1.8s via real AudioWorklet while Live Tuner stays open!
     await page.getByTestId('btn-record').click()
-    await page.waitForTimeout(1800)
+    await page.waitForTimeout(900)
+    // Verify tuner remains locked onto C4 mid-recording (shared mic lease)
+    await expect(page.getByTestId('tuner-note')).toHaveText('C4')
+    await page.waitForTimeout(900)
     await page.getByTestId('btn-stop').click()
 
     await expect(page.getByTestId('timeline-clip')).toHaveCount(1, { timeout: 10_000 })
+
+    // Close Live Tuner via 'T' keyboard shortcut
+    await page.keyboard.press('t')
+    await expect(page.getByTestId('live-tuner-panel')).toBeHidden()
 
     // 5. Configure Pitch Correction + Test Wide +12 st Octave Note-Target Override (C4 -> C5 = MIDI 72.00)
     await page.getByTestId('pitch-mode-scale').click()

@@ -213,6 +213,16 @@ function buildApplicationMenu(): Menu {
       ],
     },
     {
+      label: 'Tools',
+      submenu: [
+        {
+          label: 'Live Pitch Tuner',
+          accelerator: 'CmdOrCtrl+Shift+T',
+          click: () => sendMenuAction('toggle-tuner'),
+        },
+      ],
+    },
+    {
       label: 'View',
       submenu: [
         ...(isDev

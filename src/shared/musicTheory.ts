@@ -7,6 +7,8 @@ import type {
   Project,
   ScaleId,
   Track,
+  TunerIntonationStatus,
+  TunerScaleMode,
 } from './types'
 
 export interface PitchPresetDefinition {
@@ -279,4 +281,91 @@ export function findNearestAllowedMidi(
 export function clamp(value: number, min: number, max: number): number {
   if (!Number.isFinite(value)) return min
   return value < min ? min : value > max ? max : value
+}
+
+export const TUNER_REF_A4_MIN_HZ = 432
+export const TUNER_REF_A4_MAX_HZ = 448
+export const TUNER_DEFAULT_REF_A4_HZ = 440
+export const TUNER_IN_TUNE_CENTS = 8
+
+export interface TunerEvaluationOptions {
+  refA4Hz?: number
+  scaleMode: TunerScaleMode
+  projectKey: NoteClass
+  projectScale: ScaleId
+  prevTargetMidi?: number | null
+  inTuneThresholdCents?: number
+}
+
+export interface TunerEvaluation {
+  hz: number
+  midi: number
+  targetMidi: number
+  targetNoteName: string
+  noteLetter: string
+  octave: number
+  chromaticMidi: number
+  chromaticNoteName: string
+  cents: number
+  status: TunerIntonationStatus
+  inProjectKey: boolean
+}
+
+export function clampTunerRefA4Hz(refA4Hz: number): number {
+  if (!Number.isFinite(refA4Hz)) return TUNER_DEFAULT_REF_A4_HZ
+  return Math.round(clamp(refA4Hz, TUNER_REF_A4_MIN_HZ, TUNER_REF_A4_MAX_HZ))
+}
+
+export function hzToMidiWithRef(hz: number, refA4Hz = TUNER_DEFAULT_REF_A4_HZ): number {
+  if (!Number.isFinite(hz) || hz <= 0) return Number.NaN
+  const safeRef =
+    Number.isFinite(refA4Hz) && refA4Hz > 0
+      ? clamp(refA4Hz, TUNER_REF_A4_MIN_HZ, TUNER_REF_A4_MAX_HZ)
+      : TUNER_DEFAULT_REF_A4_HZ
+  return 69 + 12 * Math.log2(hz / safeRef)
+}
+
+export function evaluateTunerPitch(
+  hz: number,
+  options: TunerEvaluationOptions,
+): TunerEvaluation | null {
+  if (!Number.isFinite(hz) || hz <= 0) return null
+  const refA4 = options.refA4Hz ?? TUNER_DEFAULT_REF_A4_HZ
+  const midi = hzToMidiWithRef(hz, refA4)
+  if (!Number.isFinite(midi)) return null
+
+  const scaleMask = buildScaleMask(options.projectKey, options.projectScale)
+  const chromaticMidi = Math.round(midi)
+  const chromaticPc = ((chromaticMidi % 12) + 12) % 12
+  const inProjectKey = Boolean(scaleMask[chromaticPc])
+
+  const targetMidi =
+    options.scaleMode === 'key'
+      ? findNearestAllowedMidi(midi, scaleMask, options.prevTargetMidi ?? null, 12)
+      : chromaticMidi
+
+  const targetPc = ((targetMidi % 12) + 12) % 12
+  const noteLetter = NOTE_NAMES[targetPc] ?? 'C'
+  const octave = Math.floor(targetMidi / 12) - 1
+  const targetNoteName = `${noteLetter}${octave}`
+  const chromaticNoteName = midiToNoteName(chromaticMidi)
+
+  const cents = (midi - targetMidi) * 100
+  const threshold = options.inTuneThresholdCents ?? TUNER_IN_TUNE_CENTS
+  const status: TunerIntonationStatus =
+    Math.abs(cents) <= threshold ? 'in-tune' : cents < 0 ? 'flat' : 'sharp'
+
+  return {
+    hz,
+    midi,
+    targetMidi,
+    targetNoteName,
+    noteLetter,
+    octave,
+    chromaticMidi,
+    chromaticNoteName,
+    cents,
+    status,
+    inProjectKey,
+  }
 }

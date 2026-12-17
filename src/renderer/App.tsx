@@ -6,6 +6,7 @@ import { useDawStore } from '../store/dawStore'
 import { ExportModal } from './components/ExportModal'
 import { ImportStemsModal } from './components/ImportStemsModal'
 import { InspectorPanel } from './components/InspectorPanel'
+import { LiveTunerPanel, type TunerFrameUpdater } from './components/LiveTunerPanel'
 import { MobileProjectSheet } from './components/MobileProjectSheet'
 import { MobileTopBar } from './components/MobileTopBar'
 import { MobileTransportDock } from './components/MobileTransportDock'
@@ -73,6 +74,7 @@ export const App: React.FC = () => {
   const isRecording = useDawStore((s) => s.isRecording)
   const isCountingIn = useDawStore((s) => s.isCountingIn)
   const isMicPopoverOpen = useDawStore((s) => s.isMicPopoverOpen)
+  const isTunerOpen = useDawStore((s) => s.isTunerOpen)
   const zoomPxPerSec = useDawStore((s) => s.zoomPxPerSec)
   const selectedTrackId = useDawStore((s) => s.selectedTrackId)
   const selectedClipId = useDawStore((s) => s.selectedClipId)
@@ -123,6 +125,7 @@ export const App: React.FC = () => {
   const contourMetaRef = useRef<ContourPlayheadMeta | null>(null)
   const grReadoutRef = useRef<HTMLSpanElement | null>(null)
   const grBarRef = useRef<HTMLDivElement | null>(null)
+  const tunerFrameRef = useRef<TunerFrameUpdater | null>(null)
 
   const rafIdRef = useRef<number | null>(null)
   const lastTextTsRef = useRef<number>(0)
@@ -256,7 +259,8 @@ export const App: React.FC = () => {
     }
 
     // 7. Throttled ~15Hz DOM text readouts (forced immediately during scrub/seek)
-    if (forceText || now - lastTextTsRef.current >= TEXT_READOUT_INTERVAL_MS) {
+    const shouldUpdateText = forceText || now - lastTextTsRef.current >= TEXT_READOUT_INTERVAL_MS
+    if (shouldUpdateText) {
       lastTextTsRef.current = now
 
       const formattedTc = formatTimecode(activeSec)
@@ -302,6 +306,11 @@ export const App: React.FC = () => {
           liveCentsRef.current.style.color = 'var(--ink-muted)'
         }
       }
+    }
+
+    // 8. Live Pitch Tuner gauge, trace canvas (60 Hz), and stabilized text readouts
+    if (store.isTunerOpen) {
+      tunerFrameRef.current?.(now, shouldUpdateText)
     }
   }
 
@@ -394,6 +403,11 @@ export const App: React.FC = () => {
           if (store.isRecording || store.isCountingIn || modalOpen) return
           void audioEngine.loadDemoSession()
           break
+        case 'toggle-tuner':
+          if (modalOpen) return
+          audioEngine.unlockAudioSync()
+          store.toggleTunerOpen()
+          break
         case 'undo':
           if (isEditableTarget(document.activeElement)) {
             document.execCommand('undo')
@@ -457,6 +471,14 @@ export const App: React.FC = () => {
         return
       }
 
+      // Browser-only fallback for Shift+Cmd/Ctrl+T (Electron uses native Tools menu IPC)
+      if (!window.intonApi && mod && e.shiftKey && key === 't') {
+        e.preventDefault()
+        audioEngine.unlockAudioSync()
+        store.toggleTunerOpen()
+        return
+      }
+
       // Undo / Redo
       if (mod && key === 'z') {
         e.preventDefault()
@@ -492,6 +514,13 @@ export const App: React.FC = () => {
         } else {
           void audioEngine.startRecording()
         }
+        return
+      }
+
+      if (key === 't' && !mod && !e.altKey && !e.shiftKey) {
+        e.preventDefault()
+        audioEngine.unlockAudioSync()
+        store.toggleTunerOpen()
         return
       }
 
@@ -596,6 +625,7 @@ export const App: React.FC = () => {
       isRecording ||
       isCountingIn ||
       isMicPopoverOpen ||
+      isTunerOpen ||
       audioEngine.telemetry.isAudioActive ||
       audioEngine.telemetry.isScrubbing
 
@@ -616,7 +646,8 @@ export const App: React.FC = () => {
         s.isPlaying ||
         s.isRecording ||
         s.isCountingIn ||
-        s.isMicPopoverOpen
+        s.isMicPopoverOpen ||
+        s.isTunerOpen
       ) {
         rafIdRef.current = requestAnimationFrame(tick)
       } else {
@@ -640,6 +671,7 @@ export const App: React.FC = () => {
     isRecording,
     isCountingIn,
     isMicPopoverOpen,
+    isTunerOpen,
     zoomPxPerSec,
     selectedTrackId,
     viewportMode,
@@ -790,6 +822,7 @@ export const App: React.FC = () => {
         </>
       )}
 
+      <LiveTunerPanel tunerFrameRef={tunerFrameRef} isMobile={isMobile} />
       <ImportStemsModal />
       <ExportModal />
 

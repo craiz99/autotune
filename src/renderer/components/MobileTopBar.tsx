@@ -5,6 +5,7 @@ import type { MicDiagnosticsState } from '../../shared/types'
 import { useDawStore } from '../../store/dawStore'
 import type { MobileWorkspaceTab } from '../hooks/useViewportMode'
 import { MicPopover } from './MicPopover'
+import { useHasActiveLiveTool } from './ToolsMenu'
 
 export interface MobileTopBarProps {
   isLandscape: boolean
@@ -41,6 +42,7 @@ export const MobileTopBar: React.FC<MobileTopBarProps> = ({
   const isDirty = useDawStore((s) => s.isDirty)
   const isMicPopoverOpen = useDawStore((s) => s.isMicPopoverOpen)
   const setMicPopoverOpen = useDawStore((s) => s.setMicPopoverOpen)
+  const hasActiveLiveTool = useHasActiveLiveTool()
 
   const [micDiag, setMicDiag] = useState<MicDiagnosticsState>(() => audioEngine.getMicDiagnostics())
   const micBtnRef = useRef<HTMLButtonElement | null>(null)
@@ -290,7 +292,7 @@ export const MobileTopBar: React.FC<MobileTopBarProps> = ({
         <button
           type="button"
           data-testid="mobile-btn-project-menu"
-          aria-label="Open project and file menu"
+          aria-label="Open project, tools, and file menu"
           onClick={(e) => {
             e.currentTarget.blur()
             onOpenProjectSheet()
@@ -299,6 +301,13 @@ export const MobileTopBar: React.FC<MobileTopBarProps> = ({
           style={{ width: 32, height: 28, padding: 0, fontSize: '15px', letterSpacing: 0 }}
         >
           ⋯
+          {hasActiveLiveTool && (
+            <span
+              aria-label="Live tool active"
+              className="absolute top-1 left-1 inline-block w-1.5 h-1.5 rounded-full"
+              style={{ backgroundColor: 'var(--accent-green)' }}
+            />
+          )}
           {isDirty && (
             <span
               aria-label="Unsaved changes"

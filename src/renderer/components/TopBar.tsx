@@ -4,6 +4,7 @@ import { NOTE_NAMES, SCALE_DEFINITIONS } from '../../shared/musicTheory'
 import type { MicDiagnosticsState, NoteClass, ScaleId, TimeSignature } from '../../shared/types'
 import { useDawStore } from '../../store/dawStore'
 import { MicPopover } from './MicPopover'
+import { ToolsMenu, useHasActiveLiveTool } from './ToolsMenu'
 
 export interface TopBarProps {
   timecodeRef: React.MutableRefObject<HTMLSpanElement | null>
@@ -22,6 +23,8 @@ export const TopBar: React.FC<TopBarProps> = ({ timecodeRef, micMeterElsRef }) =
   const isCountingIn = useDawStore((s) => s.isCountingIn)
   const isDirty = useDawStore((s) => s.isDirty)
   const isMicPopoverOpen = useDawStore((s) => s.isMicPopoverOpen)
+  const isToolsMenuOpen = useDawStore((s) => s.isToolsMenuOpen)
+  const hasActiveLiveTool = useHasActiveLiveTool()
 
   const setBpm = useDawStore((s) => s.setBpm)
   const setTimeSignature = useDawStore((s) => s.setTimeSignature)
@@ -32,10 +35,12 @@ export const TopBar: React.FC<TopBarProps> = ({ timecodeRef, micMeterElsRef }) =
   const setImportModalOpen = useDawStore((s) => s.setImportModalOpen)
   const setExportModalOpen = useDawStore((s) => s.setExportModalOpen)
   const setMicPopoverOpen = useDawStore((s) => s.setMicPopoverOpen)
+  const setToolsMenuOpen = useDawStore((s) => s.setToolsMenuOpen)
 
   const [bpmDraft, setBpmDraft] = useState(String(bpm))
   const [micDiag, setMicDiag] = useState<MicDiagnosticsState>(() => audioEngine.getMicDiagnostics())
   const micBtnRef = useRef<HTMLButtonElement | null>(null)
+  const toolsBtnRef = useRef<HTMLButtonElement | null>(null)
 
   useEffect(() => {
     setBpmDraft(String(bpm))
@@ -424,7 +429,7 @@ export const TopBar: React.FC<TopBarProps> = ({ timecodeRef, micMeterElsRef }) =
         </div>
       </div>
 
-      {/* Right: Mic, Demo, File & Export Actions */}
+      {/* Right: Mic, Tools, Demo, File & Export Actions */}
       <div className="flex items-center gap-1 shrink-0">
         <button
           ref={micBtnRef}
@@ -437,7 +442,7 @@ export const TopBar: React.FC<TopBarProps> = ({ timecodeRef, micMeterElsRef }) =
             setMicPopoverOpen(!isMicPopoverOpen)
           }}
           className={`sw-btn ${isMicPopoverOpen ? 'sw-btn--active' : ''}`}
-          style={{ padding: '0 8px' }}
+          style={{ padding: '0 7px' }}
         >
           <span
             aria-hidden="true"
@@ -445,6 +450,36 @@ export const TopBar: React.FC<TopBarProps> = ({ timecodeRef, micMeterElsRef }) =
             style={{ backgroundColor: isMicPopoverOpen ? 'var(--bg-surface)' : micDotColor }}
           />
           MIC
+        </button>
+
+        <button
+          ref={toolsBtnRef}
+          type="button"
+          data-testid="btn-tools"
+          aria-haspopup="menu"
+          aria-expanded={isToolsMenuOpen}
+          title="Vocal & studio tools (Live Pitch Tuner: T)"
+          onClick={(e) => {
+            e.currentTarget.blur()
+            audioEngine.unlockAudioSync()
+            setToolsMenuOpen(!isToolsMenuOpen)
+          }}
+          className={`sw-btn ${isToolsMenuOpen ? 'sw-btn--active' : ''}`}
+          style={{ padding: '0 7px' }}
+        >
+          {hasActiveLiveTool && (
+            <span
+              aria-hidden="true"
+              className="inline-block w-1.5 h-1.5 rounded-full"
+              style={{
+                backgroundColor: isToolsMenuOpen ? 'var(--accent-green)' : 'var(--accent-green)',
+              }}
+            />
+          )}
+          TOOLS
+          <span aria-hidden="true" style={{ fontSize: '8px', opacity: 0.72, marginLeft: -1 }}>
+            ▾
+          </span>
         </button>
 
         <button
@@ -458,7 +493,7 @@ export const TopBar: React.FC<TopBarProps> = ({ timecodeRef, micMeterElsRef }) =
             void audioEngine.loadDemoSession()
           }}
           className="sw-btn"
-          style={{ padding: '0 8px' }}
+          style={{ padding: '0 7px' }}
         >
           DEMO
         </button>
@@ -470,7 +505,7 @@ export const TopBar: React.FC<TopBarProps> = ({ timecodeRef, micMeterElsRef }) =
           title="Import audio or stems (MP3, WAV, M4A, AIFF, FLAC)"
           onClick={handleImportClick}
           className="sw-btn"
-          style={{ padding: '0 8px' }}
+          style={{ padding: '0 7px' }}
         >
           IMPORT
         </button>
@@ -485,7 +520,7 @@ export const TopBar: React.FC<TopBarProps> = ({ timecodeRef, micMeterElsRef }) =
             void audioEngine.openProject()
           }}
           className="sw-btn"
-          style={{ padding: '0 8px' }}
+          style={{ padding: '0 7px' }}
         >
           OPEN
         </button>
@@ -500,7 +535,7 @@ export const TopBar: React.FC<TopBarProps> = ({ timecodeRef, micMeterElsRef }) =
             void audioEngine.saveProject(false)
           }}
           className="sw-btn"
-          style={{ padding: '0 8px' }}
+          style={{ padding: '0 7px' }}
         >
           SAVE
           {isDirty && (
@@ -522,13 +557,14 @@ export const TopBar: React.FC<TopBarProps> = ({ timecodeRef, micMeterElsRef }) =
             setExportModalOpen(true)
           }}
           className="sw-btn sw-btn--primary"
-          style={{ padding: '0 8px' }}
+          style={{ padding: '0 7px' }}
         >
           EXPORT
         </button>
       </div>
 
       <MicPopover micMeterElsRef={micMeterElsRef} anchorRef={micBtnRef} />
+      <ToolsMenu anchorRef={toolsBtnRef} />
     </header>
   )
 }

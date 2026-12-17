@@ -1,5 +1,11 @@
 import { create } from 'zustand'
-import { canonicalizeNoteOverrides, clamp, ensureNonEmptyMask } from '../shared/musicTheory'
+import {
+  canonicalizeNoteOverrides,
+  clamp,
+  clampTunerRefA4Hz,
+  ensureNonEmptyMask,
+  TUNER_DEFAULT_REF_A4_HZ,
+} from '../shared/musicTheory'
 import { classifyStemFilename, formatStemTrackName } from '../shared/stemClassifier'
 import {
   createDefaultPitchSettings,
@@ -19,9 +25,49 @@ import type {
   ToneSettings,
   Track,
   TrackKind,
+  TunerFeelMode,
+  TunerScaleMode,
 } from '../shared/types'
 
 export const MAX_HISTORY = 60
+
+const TUNER_PREFS_STORAGE_KEY = 'inton.tunerPrefs.v1'
+
+interface PersistedTunerPrefs {
+  scaleMode: TunerScaleMode
+  feel: TunerFeelMode
+  refA4Hz: number
+}
+
+function loadPersistedTunerPrefs(): PersistedTunerPrefs {
+  const fallback: PersistedTunerPrefs = {
+    scaleMode: 'chromatic',
+    feel: 'fast',
+    refA4Hz: TUNER_DEFAULT_REF_A4_HZ,
+  }
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return fallback
+    const raw = window.localStorage.getItem(TUNER_PREFS_STORAGE_KEY)
+    if (!raw) return fallback
+    const parsed = JSON.parse(raw) as Partial<PersistedTunerPrefs>
+    return {
+      scaleMode: parsed.scaleMode === 'key' ? 'key' : 'chromatic',
+      feel: parsed.feel === 'smooth' ? 'smooth' : 'fast',
+      refA4Hz: clampTunerRefA4Hz(parsed.refA4Hz ?? TUNER_DEFAULT_REF_A4_HZ),
+    }
+  } catch {
+    return fallback
+  }
+}
+
+function savePersistedTunerPrefs(prefs: PersistedTunerPrefs): void {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return
+    window.localStorage.setItem(TUNER_PREFS_STORAGE_KEY, JSON.stringify(prefs))
+  } catch {
+    // Ignore storage quota or sandbox restrictions
+  }
+}
 
 export interface DawBanner {
   type: 'info' | 'warning' | 'error'
@@ -60,6 +106,11 @@ export interface DawStoreState {
   isImportModalOpen: boolean
   isExportModalOpen: boolean
   isMicPopoverOpen: boolean
+  isToolsMenuOpen: boolean
+  isTunerOpen: boolean
+  tunerScaleMode: TunerScaleMode
+  tunerFeel: TunerFeelMode
+  tunerRefA4Hz: number
 }
 
 export interface DawStoreActions {
@@ -154,6 +205,12 @@ export interface DawStoreActions {
   setImportModalOpen: (open: boolean) => void
   setExportModalOpen: (open: boolean) => void
   setMicPopoverOpen: (open: boolean) => void
+  setToolsMenuOpen: (open: boolean) => void
+  setTunerOpen: (open: boolean) => void
+  toggleTunerOpen: () => void
+  setTunerScaleMode: (mode: TunerScaleMode) => void
+  setTunerFeel: (feel: TunerFeelMode) => void
+  setTunerRefA4Hz: (hz: number) => void
 }
 
 export type DawStore = DawStoreState & DawStoreActions
@@ -527,6 +584,7 @@ function snapVocalTracksFollowingProjectKey(tracks: readonly Track[]): {
 
 function createInitialState(): DawStoreState {
   const project = createInitialProject()
+  const tunerPrefs = loadPersistedTunerPrefs()
   return {
     project,
     past: [],
@@ -548,6 +606,11 @@ function createInitialState(): DawStoreState {
     isImportModalOpen: false,
     isExportModalOpen: false,
     isMicPopoverOpen: false,
+    isToolsMenuOpen: false,
+    isTunerOpen: false,
+    tunerScaleMode: tunerPrefs.scaleMode,
+    tunerFeel: tunerPrefs.feel,
+    tunerRefA4Hz: tunerPrefs.refA4Hz,
   }
 }
 
@@ -1761,7 +1824,61 @@ export const useDawStore = create<DawStore>()((set, get) => {
     },
 
     setMicPopoverOpen(isMicPopoverOpen) {
-      set({ isMicPopoverOpen })
+      set((state) => ({
+        isMicPopoverOpen,
+        ...(isMicPopoverOpen && state.isToolsMenuOpen ? { isToolsMenuOpen: false } : {}),
+      }))
+    },
+
+    setToolsMenuOpen(isToolsMenuOpen) {
+      set((state) => ({
+        isToolsMenuOpen,
+        ...(isToolsMenuOpen && state.isMicPopoverOpen ? { isMicPopoverOpen: false } : {}),
+      }))
+    },
+
+    setTunerOpen(isTunerOpen) {
+      set({ isTunerOpen })
+    },
+
+    toggleTunerOpen() {
+      set((state) => ({ isTunerOpen: !state.isTunerOpen }))
+    },
+
+    setTunerScaleMode(tunerScaleMode) {
+      set((state) => {
+        const nextMode: TunerScaleMode = tunerScaleMode === 'key' ? 'key' : 'chromatic'
+        savePersistedTunerPrefs({
+          scaleMode: nextMode,
+          feel: state.tunerFeel,
+          refA4Hz: state.tunerRefA4Hz,
+        })
+        return { tunerScaleMode: nextMode }
+      })
+    },
+
+    setTunerFeel(tunerFeel) {
+      set((state) => {
+        const nextFeel: TunerFeelMode = tunerFeel === 'smooth' ? 'smooth' : 'fast'
+        savePersistedTunerPrefs({
+          scaleMode: state.tunerScaleMode,
+          feel: nextFeel,
+          refA4Hz: state.tunerRefA4Hz,
+        })
+        return { tunerFeel: nextFeel }
+      })
+    },
+
+    setTunerRefA4Hz(hz) {
+      set((state) => {
+        const clamped = clampTunerRefA4Hz(hz)
+        savePersistedTunerPrefs({
+          scaleMode: state.tunerScaleMode,
+          feel: state.tunerFeel,
+          refA4Hz: clamped,
+        })
+        return { tunerRefA4Hz: clamped }
+      })
     },
   }
 })

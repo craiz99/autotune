@@ -3,7 +3,9 @@ import {
   buildScaleMask,
   canonicalizeNoteOverrides,
   clamp,
+  clampTunerRefA4Hz,
   ensureNonEmptyMask,
+  evaluateTunerPitch,
   findNearestAllowedMidi,
   getActivePitchPreset,
   getEffectiveNoteMask,
@@ -11,6 +13,7 @@ import {
   getScaleLabel,
   hashPitchSettings,
   hzToMidi,
+  hzToMidiWithRef,
   isDryPitchHash,
   isPitchProcessingActive,
   midiToHz,
@@ -282,4 +285,63 @@ describe('musicTheory', () => {
       }),
     ).toBeNull()
   })
+
+  it('evaluates live tuner pitch accurately for A4 calibration, Chromatic vs Key modes, and ±8¢ in-tune lock', () => {
+    expect(clampTunerRefA4Hz(440)).toBe(440)
+    expect(clampTunerRefA4Hz(420)).toBe(432)
+    expect(clampTunerRefA4Hz(460)).toBe(448)
+    expect(hzToMidiWithRef(432, 432)).toBeCloseTo(69, 6)
+    expect(hzToMidiWithRef(442, 442)).toBeCloseTo(69, 6)
+    expect(Number.isNaN(hzToMidiWithRef(0, 440))).toBe(true)
+
+    // In-tune within ±8¢: A4 +5¢
+    const inTune = evaluateTunerPitch(midiToHz(69.05), {
+      refA4Hz: 440,
+      scaleMode: 'chromatic',
+      projectKey: 0,
+      projectScale: 'major',
+    })
+    expect(inTune).not.toBeNull()
+    expect(inTune?.targetNoteName).toBe('A4')
+    expect(inTune?.cents).toBeCloseTo(5, 1)
+    expect(inTune?.status).toBe('in-tune')
+    expect(inTune?.inProjectKey).toBe(true)
+
+    // Flat C4 −45¢ in C Major
+    const flatC4 = evaluateTunerPitch(midiToHz(59.55), {
+      refA4Hz: 440,
+      scaleMode: 'chromatic',
+      projectKey: 0,
+      projectScale: 'major',
+    })
+    expect(flatC4?.targetNoteName).toBe('C4')
+    expect(flatC4?.cents).toBeCloseTo(-45, 1)
+    expect(flatC4?.status).toBe('flat')
+    expect(flatC4?.inProjectKey).toBe(true)
+
+    // Out-of-key C#4 +16¢ in Chromatic vs Project Key (C Major)
+    const sharpCSharpChr = evaluateTunerPitch(midiToHz(61.16), {
+      refA4Hz: 440,
+      scaleMode: 'chromatic',
+      projectKey: 0,
+      projectScale: 'major',
+    })
+    expect(sharpCSharpChr?.targetNoteName).toBe('C#4')
+    expect(sharpCSharpChr?.inProjectKey).toBe(false)
+    expect(sharpCSharpChr?.status).toBe('sharp')
+    expect(sharpCSharpChr?.cents).toBeCloseTo(16, 1)
+
+    // Same pitch in Project Key (C Major) targets D4 (62) at −84¢ flat
+    const sharpCSharpKey = evaluateTunerPitch(midiToHz(61.16), {
+      refA4Hz: 440,
+      scaleMode: 'key',
+      projectKey: 0,
+      projectScale: 'major',
+    })
+    expect(sharpCSharpKey?.targetNoteName).toBe('D4')
+    expect(sharpCSharpKey?.cents).toBeCloseTo(-84, 1)
+    expect(sharpCSharpKey?.status).toBe('flat')
+    expect(sharpCSharpKey?.inProjectKey).toBe(false)
+  })
 })
+

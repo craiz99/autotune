@@ -833,6 +833,53 @@ describe('dawStore', () => {
     expect(useDawStore.getState().project.assets['stem-vox-0001']).toBeUndefined()
     expect(useDawStore.getState().project.assets['stem-inst-0002']).toBeUndefined()
   })
+
+  it('manages Tools menu and Live Tuner UI state cleanly without dirtying project or undo history', () => {
+    const before = useDawStore.getState()
+    expect(before.isToolsMenuOpen).toBe(false)
+    expect(before.isTunerOpen).toBe(false)
+    expect(before.tunerScaleMode).toBe('chromatic')
+    expect(before.tunerFeel).toBe('fast')
+    expect(before.tunerRefA4Hz).toBe(440)
+
+    // Opening Tools menu closes MicPopover and vice versa
+    useDawStore.getState().setMicPopoverOpen(true)
+    expect(useDawStore.getState().isMicPopoverOpen).toBe(true)
+    useDawStore.getState().setToolsMenuOpen(true)
+    expect(useDawStore.getState().isToolsMenuOpen).toBe(true)
+    expect(useDawStore.getState().isMicPopoverOpen).toBe(false)
+    useDawStore.getState().setMicPopoverOpen(true)
+    expect(useDawStore.getState().isMicPopoverOpen).toBe(true)
+    expect(useDawStore.getState().isToolsMenuOpen).toBe(false)
+
+    // Toggling tuner and changing scale/feel/A4 calibration stay strictly non-undoable
+    useDawStore.getState().toggleTunerOpen()
+    expect(useDawStore.getState().isTunerOpen).toBe(true)
+    useDawStore.getState().setTunerScaleMode('key')
+    useDawStore.getState().setTunerFeel('smooth')
+    useDawStore.getState().setTunerRefA4Hz(442)
+    expect(useDawStore.getState().tunerScaleMode).toBe('key')
+    expect(useDawStore.getState().tunerFeel).toBe('smooth')
+    expect(useDawStore.getState().tunerRefA4Hz).toBe(442)
+
+    // Out-of-bounds A4 calibration clamps cleanly to [432, 448]
+    useDawStore.getState().setTunerRefA4Hz(500)
+    expect(useDawStore.getState().tunerRefA4Hz).toBe(448)
+    useDawStore.getState().setTunerRefA4Hz(400)
+    expect(useDawStore.getState().tunerRefA4Hz).toBe(432)
+
+    // Undo history and dirty flag remain untouched
+    expect(useDawStore.getState().past).toHaveLength(0)
+    expect(useDawStore.getState().future).toHaveLength(0)
+    expect(useDawStore.getState().isDirty).toBe(false)
+
+    // Reset back to defaults for cleanliness
+    useDawStore.getState().setTunerOpen(false)
+    useDawStore.getState().setTunerScaleMode('chromatic')
+    useDawStore.getState().setTunerFeel('fast')
+    useDawStore.getState().setTunerRefA4Hz(440)
+  })
 })
+
 
 
