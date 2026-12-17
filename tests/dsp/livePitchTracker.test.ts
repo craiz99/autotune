@@ -191,4 +191,26 @@ describe('LivePitchTracker', () => {
     const tail = frames.slice(-10)
     expect(tail.every((f) => f.voiced && Math.abs((hzToMidi(f.hz) - 69) * 100) < 2.0)).toBe(true)
   })
+
+  it('tracks tones at both advertised range edges (62.1 Hz and 1149.9 Hz) across 44.1 kHz and 48 kHz', () => {
+    const cases = [
+      { sr: 44100, hz: 62.1 },
+      { sr: 48000, hz: 62.1 },
+      { sr: 44100, hz: 1149.9 },
+      { sr: 48000, hz: 1149.9 },
+    ]
+
+    for (const { sr, hz } of cases) {
+      const tracker = new LivePitchTracker(sr)
+      const signal = generateSine(hz, 0.5, sr, 0.3)
+      const { frames } = feedInQuanta(tracker, signal, 128)
+      const final50 = frames.slice(-50)
+      expect(final50).toHaveLength(50)
+      for (const frame of final50) {
+        expect(frame.voiced).toBe(true)
+        const errCents = Math.abs((hzToMidi(frame.hz) - hzToMidi(hz)) * 100)
+        expect(errCents).toBeLessThan(6.0)
+      }
+    }
+  })
 })

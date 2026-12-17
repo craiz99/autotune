@@ -45,6 +45,10 @@ function resetBiquad(st: BiquadState): void {
 // Voicing & RMS hysteresis thresholds calibrated for live vocal singing
 const MIN_VOCAL_HZ = 62 // Just below C2 (65.41 Hz)
 const MAX_VOCAL_HZ = 1150 // Above C6 (1046.50 Hz)
+// Small estimator tolerance (~±26¢) so valid tones near the advertised [62, 1150] Hz edges
+// are not rejected by sub-sample parabolic interpolation variance
+const MIN_ACCEPTED_HZ = MIN_VOCAL_HZ * 0.985
+const MAX_ACCEPTED_HZ = MAX_VOCAL_HZ * 1.015
 const ENTER_CMNDF = 0.14
 const STAY_CMNDF = 0.24
 // -44 dBFS (~0.00631) enter, -52 dBFS (~0.00251) stay
@@ -56,12 +60,12 @@ const STAY_RMS = Math.pow(10, -52 / 20)
  * Pure TypeScript — safe to run directly inside an AudioWorkletProcessor or Node Vitest tests.
  *
  * Architecture:
- * - Causal 55 Hz HPF + 4th-order Butterworth anti-aliasing LPF (~1.8 kHz)
+ * - Zero-overshoot 1st-order 25 Hz DC blocker + 4th-order Butterworth anti-aliasing LPF (~1.8 kHz)
  * - Sample-rate-adaptive decimation to ~11–12 kHz (`decim` = 4 at 44.1/48 kHz, 8 at 88.2/96 kHz)
  * - Right-aligned causal difference function `d(tau) = sum_{j=0}^{W-1} (x[now - j] - x[now - j - tau])^2`
  *   accelerated by a single 512-point packed complex FFT + half-size Hermitian real IFFT
  * - ~5.3 ms hop (`256` samples @ 48 kHz) -> ~18–22 ms onset lock on C3–C6, ~30–34 ms down to C2
- * - Parabolic interpolation on raw `d(tau)` for <0.5c accuracy + 0-lag causal octave-jump guard
+ * - Parabolic interpolation on raw `d(tau)` (with +1 buffer lag beyond tauMax) for <0.5c accuracy + 0-lag causal octave-jump guard
  */
 export class LivePitchTracker {
   readonly sampleRate: number
@@ -72,6 +76,7 @@ export class LivePitchTracker {
   readonly wInt: number
   readonly tauMin: number
   readonly tauMax: number
+  readonly tauBufferMax: number
   readonly windowWork: number
 
   private readonly hpf: BiquadState
@@ -131,10 +136,13 @@ export class LivePitchTracker {
     this.workFs = safeFs / this.decim
     this.hopWork = Math.max(1, Math.round(this.workFs * 0.0053333333))
     this.hopSamples = this.hopWork * this.decim
-    this.tauMin = Math.max(2, Math.floor(this.workFs / MAX_VOCAL_HZ))
+    // Search bounds cover [MIN_VOCAL_HZ, MAX_VOCAL_HZ] with headroom for high-edge parabolic vertices,
+    // while tauBufferMax computes one extra lag so tauMax always has both left & right neighbors.
+    this.tauMin = Math.max(2, Math.floor(this.workFs / MAX_ACCEPTED_HZ))
     this.tauMax = Math.ceil(this.workFs / MIN_VOCAL_HZ)
+    this.tauBufferMax = this.tauMax + 1
     this.wInt = Math.min(this.tauMax, Math.max(96, Math.round(this.workFs * 0.016)))
-    this.windowWork = this.wInt + this.tauMax
+    this.windowWork = this.wInt + this.tauBufferMax
 
     // Zero-overshoot 1st-order 25 Hz DC blocker + 4th-order Butterworth anti-aliasing LPF @ min(1800, 0.36 * workFs)
     const lpfCutoff = Math.min(1800, this.workFs * 0.36)
@@ -164,10 +172,10 @@ export class LivePitchTracker {
     this.ifftZRe = new Float64Array(this.halfFft)
     this.ifftZIm = new Float64Array(this.halfFft)
     this.acf = new Float64Array(this.fftSize)
-    this.diff = new Float64Array(this.tauMax + 1)
-    this.cmndf = new Float64Array(this.tauMax + 1)
-    this.minTaus = new Int32Array(this.tauMax + 1)
-    this.minVals = new Float64Array(this.tauMax + 1)
+    this.diff = new Float64Array(this.tauBufferMax + 1)
+    this.cmndf = new Float64Array(this.tauBufferMax + 1)
+    this.minTaus = new Int32Array(this.tauBufferMax + 1)
+    this.minVals = new Float64Array(this.tauBufferMax + 1)
   }
 
   reset(): void {
@@ -244,8 +252,8 @@ export class LivePitchTracker {
     }
   }
 
-  private refineTau(tauInt: number): number {
-    if (tauInt >= 1 && tauInt < this.tauMax) {
+  private refineTau(tauInt: number, maxValidLag: number): number {
+    if (tauInt >= 1 && tauInt < maxValidLag) {
       const s0 = this.diff[tauInt - 1]
       const s1 = this.diff[tauInt]
       const s2 = this.diff[tauInt + 1]
@@ -353,20 +361,19 @@ export class LivePitchTracker {
 
     ifftRealHermitian(prodRe, prodIm, this.ifftZRe, this.ifftZIm, this.acf)
 
-    // Difference function d(tau) and CMNDF d'(tau)
+    // Difference function d(tau) and CMNDF d'(tau) up to activeDiffMax (includes +1 lag for edge interpolation)
     const acf = this.acf
     const diff = this.diff
     const cmndf = this.cmndf
-    const tauMax = this.tauMax
     const tauMin = this.tauMin
-    // Only evaluate lags whose delayed segment [tau .. tau + wInt - 1] is populated in the ring buffer
-    const activeTauMax = Math.min(tauMax, this.ringFilled - wInt)
+    const activeDiffMax = Math.min(this.tauBufferMax, this.ringFilled - wInt)
+    const activeSearchMax = Math.min(this.tauMax, activeDiffMax)
 
     const e0 = recentEnergy
     diff[0] = 0
     cmndf[0] = 1
     let runningSum = 0
-    for (let tau = 1; tau <= activeTauMax; tau++) {
+    for (let tau = 1; tau <= activeDiffMax; tau++) {
       const eTau = prefSq[tau + wInt] - prefSq[tau]
       const d = e0 + eTau - 2 * acf[tau]
       const clampedD = d > 0 ? d : 0
@@ -375,24 +382,24 @@ export class LivePitchTracker {
       cmndf[tau] = runningSum > 1e-12 ? (clampedD * tau) / runningSum : 1
     }
 
-    // Collect local minima in [tauMin, activeTauMax] with parabolic vertex depth
+    // Collect local minima in [tauMin, activeSearchMax] using right neighbor up to activeDiffMax
     const minTaus = this.minTaus
     const minVals = this.minVals
     let numMins = 0
     let globalMinTau = tauMin
     let globalMinVal = cmndf[tauMin]
 
-    for (let tau = tauMin; tau <= activeTauMax; tau++) {
+    for (let tau = tauMin; tau <= activeSearchMax; tau++) {
       const v = cmndf[tau]
       if (v < globalMinVal) {
         globalMinVal = v
         globalMinTau = tau
       }
       const left = cmndf[tau - 1]
-      const right = tau < activeTauMax ? cmndf[tau + 1] : Number.POSITIVE_INFINITY
+      const right = tau < activeDiffMax ? cmndf[tau + 1] : Number.POSITIVE_INFINITY
       if (v <= left && v < right) {
         let dipVal = v
-        if (tau < activeTauMax) {
+        if (tau < activeDiffMax) {
           const curv = left - 2 * v + right
           if (curv > 1e-12) {
             const slope = left - right
@@ -430,7 +437,7 @@ export class LivePitchTracker {
 
     let chosenTauInt = minTaus[chosenIdx]
     let chosenVal = minVals[chosenIdx]
-    let refinedTau = this.refineTau(chosenTauInt)
+    let refinedTau = this.refineTau(chosenTauInt, activeDiffMax)
     let f0 = this.workFs / refinedTau
     let midi440 = hzToMidi(f0)
 
@@ -447,7 +454,7 @@ export class LivePitchTracker {
         let contBestVal = Number.POSITIVE_INFINITY
         for (let i = 0; i < numMins; i++) {
           if (minVals[i] >= STAY_CMNDF + 0.08) continue
-          const cTau = this.refineTau(minTaus[i])
+          const cTau = this.refineTau(minTaus[i], activeDiffMax)
           const cMidi = hzToMidi(this.workFs / cTau)
           if (Math.abs(cMidi - this.prevMidi) < 2.5 && minVals[i] < contBestVal) {
             contBestVal = minVals[i]
@@ -459,7 +466,7 @@ export class LivePitchTracker {
           this.pendingOctaveJumpCount++
           chosenTauInt = minTaus[contIdx]
           chosenVal = minVals[contIdx]
-          refinedTau = this.refineTau(chosenTauInt)
+          refinedTau = this.refineTau(chosenTauInt, activeDiffMax)
           f0 = this.workFs / refinedTau
           midi440 = hzToMidi(f0)
         } else {
@@ -472,7 +479,12 @@ export class LivePitchTracker {
       this.pendingOctaveJumpCount = 0
     }
 
-    if (!Number.isFinite(f0) || f0 < MIN_VOCAL_HZ || f0 > MAX_VOCAL_HZ || !Number.isFinite(midi440)) {
+    if (
+      !Number.isFinite(f0) ||
+      f0 < MIN_ACCEPTED_HZ ||
+      f0 > MAX_ACCEPTED_HZ ||
+      !Number.isFinite(midi440)
+    ) {
       this.setUnvoiced(recentRms, 0)
       return
     }

@@ -1,15 +1,17 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { audioEngine, LIVE_TUNER_TRACE_CAPACITY } from '../../audio/audioEngine'
 import {
+  buildScaleMask,
   evaluateTunerPitch,
   hzToMidiWithRef,
   NOTE_NAMES,
+  resolveTunerTargetMidi,
   TUNER_DEFAULT_REF_A4_HZ,
   TUNER_IN_TUNE_CENTS,
   TUNER_REF_A4_MAX_HZ,
   TUNER_REF_A4_MIN_HZ,
 } from '../../shared/musicTheory'
-import type { MicDiagnosticsState } from '../../shared/types'
+import type { MicDiagnosticsState, NoteClass, ScaleId, TunerScaleMode } from '../../shared/types'
 import { useDawStore } from '../../store/dawStore'
 
 export type TunerFrameUpdater = (nowMs: number, forceText: boolean) => void
@@ -174,7 +176,13 @@ export const LiveTunerPanel: React.FC<LiveTunerPanelProps> = ({
       return
     }
 
-    const drawTrace = (nowMs: number, targetMidi: number | null, refA4: number) => {
+    const drawTrace = (
+      nowMs: number,
+      refA4: number,
+      activeScaleMode: TunerScaleMode,
+      activeProjectKey: NoteClass,
+      activeProjectScale: ScaleId,
+    ) => {
       const canvas = traceCanvasRef.current
       if (!canvas) return
       const cssW = Math.max(120, canvas.clientWidth || 284)
@@ -224,17 +232,21 @@ export const LiveTunerPanel: React.FC<LiveTunerPanelProps> = ({
       ctx.lineTo(cssW, Math.round(midY) + 0.5)
       ctx.stroke()
 
-      // Plot last 3.0 seconds from preallocated circular ring buffer
+      // Plot last 3.0 seconds chronologically from preallocated circular ring buffer,
+      // resolving each sample's target note independently with scale hysteresis so earlier
+      // note segments remain centered relative to their own targets across note changes & breaths.
       const lt = audioEngine.telemetry.liveTuner
       const count = lt.traceCount
       if (count > 0) {
         const startTs = nowMs - TRACE_WINDOW_MS
         const oldestIdx =
           (lt.traceWriteIdx - count + LIVE_TUNER_TRACE_CAPACITY) % LIVE_TUNER_TRACE_CAPACITY
+        const scaleMask = buildScaleMask(activeProjectKey, activeProjectScale)
 
         let prevX = 0
         let prevY = 0
         let prevMidi = Number.NaN
+        let prevTargetMidi: number | null = null
         let hasPrev = false
 
         ctx.lineWidth = 1.75
@@ -251,6 +263,7 @@ export const LiveTunerPanel: React.FC<LiveTunerPanelProps> = ({
           if (!voiced || !(hz > 0)) {
             hasPrev = false
             prevMidi = Number.NaN
+            prevTargetMidi = null
             continue
           }
 
@@ -258,15 +271,26 @@ export const LiveTunerPanel: React.FC<LiveTunerPanelProps> = ({
           if (!Number.isFinite(midi)) {
             hasPrev = false
             prevMidi = Number.NaN
+            prevTargetMidi = null
             continue
           }
 
-          const refTarget = targetMidi !== null ? targetMidi : Math.round(midi)
-          const cents = (midi - refTarget) * 100
+          const sampleTargetMidi = resolveTunerTargetMidi(
+            midi,
+            activeScaleMode,
+            scaleMask,
+            prevTargetMidi,
+          )
+          const cents = (midi - sampleTargetMidi) * 100
           const x = ((ts - startTs) / TRACE_WINDOW_MS) * cssW
           const y = centsToY(cents)
 
-          if (hasPrev && Number.isFinite(prevMidi) && Math.abs(midi - prevMidi) < 0.75) {
+          if (
+            hasPrev &&
+            prevTargetMidi === sampleTargetMidi &&
+            Number.isFinite(prevMidi) &&
+            Math.abs(midi - prevMidi) < 0.75
+          ) {
             const absC = Math.abs(cents)
             ctx.strokeStyle =
               absC <= TUNER_IN_TUNE_CENTS
@@ -283,6 +307,7 @@ export const LiveTunerPanel: React.FC<LiveTunerPanelProps> = ({
           prevX = x
           prevY = y
           prevMidi = midi
+          prevTargetMidi = sampleTargetMidi
           hasPrev = true
         }
       }
@@ -443,7 +468,13 @@ export const LiveTunerPanel: React.FC<LiveTunerPanelProps> = ({
         }
       }
 
-      drawTrace(nowMs, evaluation ? evaluation.targetMidi : null, store.tunerRefA4Hz)
+      drawTrace(
+        nowMs,
+        store.tunerRefA4Hz,
+        store.tunerScaleMode,
+        store.project.projectKey,
+        store.project.projectScale,
+      )
     }
 
     tunerFrameRef.current = updateFrame

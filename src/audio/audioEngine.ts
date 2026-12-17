@@ -293,6 +293,7 @@ export class AudioEngine {
   private telemetryRafId: number | null = null
   private previewLeaseActive = false
   private tunerLeaseActive = false
+  private tunerLeaseGen = 0
   private openOperationInFlight = false
   private sessionGen = 0
   private handledExternalRequestIds = new Set<string>()
@@ -683,6 +684,7 @@ export class AudioEngine {
 
     this.previewLeaseActive = false
     this.tunerLeaseActive = false
+    this.tunerLeaseGen++
     this.resetLiveTunerTelemetry()
     this.disconnectMicNodes()
     this.micManager.dispose()
@@ -2063,13 +2065,32 @@ export class AudioEngine {
 
   async acquireMicTuner(): Promise<void> {
     this.init()
+    const gen = ++this.tunerLeaseGen
     this.tunerLeaseActive = true
     this.resetLiveTunerTelemetry()
     this.telemetry.liveTuner.active = true
+    let leaseRequested = false
     try {
       const ctx = await this.ensureRunningContext()
+      if (gen !== this.tunerLeaseGen || !this.tunerLeaseActive) {
+        return
+      }
       await this.ensureRecorderWorkletLoaded(ctx)
+      if (gen !== this.tunerLeaseGen || !this.tunerLeaseActive) {
+        return
+      }
+      leaseRequested = true
       const stream = await this.micManager.acquireLease('tuner')
+      if (gen !== this.tunerLeaseGen || !this.tunerLeaseActive) {
+        if (!this.tunerLeaseActive) {
+          this.micManager.releaseLease('tuner')
+          this.resetLiveTunerTelemetry()
+          if (!this.micManager.hasActiveStream()) {
+            this.disconnectMicNodes()
+          }
+        }
+        return
+      }
       if (!stream) {
         this.tunerLeaseActive = false
         this.resetLiveTunerTelemetry()
@@ -2078,18 +2099,21 @@ export class AudioEngine {
         }
         return
       }
-      if (!this.tunerLeaseActive) {
-        this.micManager.releaseLease('tuner')
-        this.resetLiveTunerTelemetry()
-        if (!this.micManager.hasActiveStream()) {
-          this.disconnectMicNodes()
+      this.attachMicStreamToGraph(stream)
+    } catch (err) {
+      if (gen !== this.tunerLeaseGen) {
+        if (leaseRequested && !this.tunerLeaseActive) {
+          this.micManager.releaseLease('tuner')
+          if (!this.micManager.hasActiveStream()) {
+            this.disconnectMicNodes()
+          }
         }
         return
       }
-      this.attachMicStreamToGraph(stream)
-    } catch (err) {
       this.tunerLeaseActive = false
-      this.micManager.releaseLease('tuner')
+      if (leaseRequested) {
+        this.micManager.releaseLease('tuner')
+      }
       this.resetLiveTunerTelemetry()
       if (!this.micManager.hasActiveStream()) {
         this.disconnectMicNodes()
@@ -2102,6 +2126,7 @@ export class AudioEngine {
   }
 
   releaseMicTuner(): void {
+    this.tunerLeaseGen++
     this.tunerLeaseActive = false
     this.resetLiveTunerTelemetry()
     if (this.recorderWorkletNode) {

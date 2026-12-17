@@ -19,6 +19,7 @@ import {
   midiToHz,
   midiToNoteName,
   PITCH_PRESETS,
+  resolveTunerTraceSeries,
   SCALE_DEFINITIONS,
 } from '@shared/musicTheory'
 import { createDefaultPitchSettings, type EffectivePitchParams } from '@shared/types'
@@ -343,5 +344,54 @@ describe('musicTheory', () => {
     expect(sharpCSharpKey?.status).toBe('flat')
     expect(sharpCSharpKey?.inProjectKey).toBe(false)
   })
+
+  it('keeps both in-tune segments centered across an A4 -> B4 note change and trailing breath', () => {
+    const samples = [
+      // In-tune A4 (MIDI 69)
+      { ts: 100, hz: midiToHz(69), voiced: true },
+      { ts: 120, hz: midiToHz(69.02), voiced: true },
+      { ts: 140, hz: midiToHz(68.98), voiced: true },
+      // Switch directly to in-tune B4 (MIDI 71)
+      { ts: 160, hz: midiToHz(71), voiced: true },
+      { ts: 180, hz: midiToHz(71.03), voiced: true },
+      // Breath pause (unvoiced)
+      { ts: 200, hz: 0, voiced: false },
+    ]
+
+    for (const scaleMode of ['chromatic', 'key'] as const) {
+      const points = resolveTunerTraceSeries(samples, {
+        refA4Hz: 440,
+        scaleMode,
+        projectKey: 0, // C Major contains both A and B
+        projectScale: 'major',
+      })
+
+      expect(points).toHaveLength(6)
+      // Earlier A4 points stay centered around 0¢ (NOT shifted to −200¢ when B4 arrives!)
+      expect(points[0].targetMidi).toBe(69)
+      expect(Math.abs(points[0].cents)).toBeLessThan(1)
+      expect(points[0].status).toBe('in-tune')
+      expect(points[1].targetMidi).toBe(69)
+      expect(points[1].connectedToPrev).toBe(true)
+      expect(Math.abs(points[1].cents)).toBeLessThan(3)
+      expect(points[2].targetMidi).toBe(69)
+      expect(points[2].connectedToPrev).toBe(true)
+      expect(Math.abs(points[2].cents)).toBeLessThan(3)
+
+      // B4 segment starts cleanly disconnected from A4 and also stays centered around 0¢
+      expect(points[3].targetMidi).toBe(71)
+      expect(points[3].connectedToPrev).toBe(false)
+      expect(Math.abs(points[3].cents)).toBeLessThan(1)
+      expect(points[3].status).toBe('in-tune')
+      expect(points[4].targetMidi).toBe(71)
+      expect(points[4].connectedToPrev).toBe(true)
+      expect(Math.abs(points[4].cents)).toBeLessThan(4)
+      expect(points[4].status).toBe('in-tune')
+
+      // Trailing unvoiced breath leaves earlier resolved points untouched
+      expect(points[5].voiced).toBe(false)
+    }
+  })
 })
+
 

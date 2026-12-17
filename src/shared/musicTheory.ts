@@ -325,6 +325,109 @@ export function hzToMidiWithRef(hz: number, refA4Hz = TUNER_DEFAULT_REF_A4_HZ): 
   return 69 + 12 * Math.log2(hz / safeRef)
 }
 
+export function resolveTunerTargetMidi(
+  midi: number,
+  scaleMode: TunerScaleMode,
+  scaleMask: readonly boolean[],
+  prevTargetMidi: number | null = null,
+): number {
+  return scaleMode === 'key'
+    ? findNearestAllowedMidi(midi, scaleMask, prevTargetMidi, 12)
+    : Math.round(midi)
+}
+
+export interface TunerTraceSampleInput {
+  ts: number
+  hz: number
+  voiced: boolean
+}
+
+export interface ResolvedTunerTracePoint {
+  ts: number
+  hz: number
+  midi: number
+  targetMidi: number
+  cents: number
+  status: TunerIntonationStatus
+  voiced: boolean
+  connectedToPrev: boolean
+}
+
+export function resolveTunerTraceSeries(
+  samples: readonly TunerTraceSampleInput[],
+  options: Omit<TunerEvaluationOptions, 'prevTargetMidi'>,
+): ResolvedTunerTracePoint[] {
+  const refA4 = options.refA4Hz ?? TUNER_DEFAULT_REF_A4_HZ
+  const threshold = options.inTuneThresholdCents ?? TUNER_IN_TUNE_CENTS
+  const scaleMask = buildScaleMask(options.projectKey, options.projectScale)
+
+  const resolved: ResolvedTunerTracePoint[] = []
+  let prevTargetMidi: number | null = null
+  let prevMidi = Number.NaN
+
+  for (let i = 0; i < samples.length; i++) {
+    const s = samples[i]
+    if (!s.voiced || !Number.isFinite(s.hz) || s.hz <= 0) {
+      prevTargetMidi = null
+      prevMidi = Number.NaN
+      resolved.push({
+        ts: s.ts,
+        hz: 0,
+        midi: Number.NaN,
+        targetMidi: Number.NaN,
+        cents: 0,
+        status: 'in-tune',
+        voiced: false,
+        connectedToPrev: false,
+      })
+      continue
+    }
+
+    const midi = hzToMidiWithRef(s.hz, refA4)
+    if (!Number.isFinite(midi)) {
+      prevTargetMidi = null
+      prevMidi = Number.NaN
+      resolved.push({
+        ts: s.ts,
+        hz: 0,
+        midi: Number.NaN,
+        targetMidi: Number.NaN,
+        cents: 0,
+        status: 'in-tune',
+        voiced: false,
+        connectedToPrev: false,
+      })
+      continue
+    }
+
+    const targetMidi = resolveTunerTargetMidi(midi, options.scaleMode, scaleMask, prevTargetMidi)
+    const cents = (midi - targetMidi) * 100
+    const status: TunerIntonationStatus =
+      Math.abs(cents) <= threshold ? 'in-tune' : cents < 0 ? 'flat' : 'sharp'
+    const connectedToPrev =
+      prevTargetMidi !== null &&
+      prevTargetMidi === targetMidi &&
+      Number.isFinite(prevMidi) &&
+      Math.abs(midi - prevMidi) < 0.75
+
+    resolved.push({
+      ts: s.ts,
+      hz: s.hz,
+      midi,
+      targetMidi,
+      cents,
+      status,
+      voiced: true,
+      connectedToPrev,
+    })
+
+    prevTargetMidi = targetMidi
+    prevMidi = midi
+  }
+
+  return resolved
+}
+
 export function evaluateTunerPitch(
   hz: number,
   options: TunerEvaluationOptions,
@@ -339,10 +442,12 @@ export function evaluateTunerPitch(
   const chromaticPc = ((chromaticMidi % 12) + 12) % 12
   const inProjectKey = Boolean(scaleMask[chromaticPc])
 
-  const targetMidi =
-    options.scaleMode === 'key'
-      ? findNearestAllowedMidi(midi, scaleMask, options.prevTargetMidi ?? null, 12)
-      : chromaticMidi
+  const targetMidi = resolveTunerTargetMidi(
+    midi,
+    options.scaleMode,
+    scaleMask,
+    options.prevTargetMidi ?? null,
+  )
 
   const targetPc = ((targetMidi % 12) + 12) % 12
   const noteLetter = NOTE_NAMES[targetPc] ?? 'C'
