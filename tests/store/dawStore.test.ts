@@ -770,5 +770,69 @@ describe('dawStore', () => {
     expect(useDawStore.getState().project.tracks[0].pitch.strength).toBe(0.55)
     expect(useDawStore.getState().project.tracks[0].pitch.vibratoPreserve).toBe(0.7)
   })
+
+  it('appends multi-stem imports in one atomic Undo step with Pitch OFF and selects the vocal stem', () => {
+    const initialCount = useDawStore.getState().project.tracks.length
+    const pastBefore = useDawStore.getState().past.length
+
+    const created = useDawStore.getState().addImportedTracks([
+      {
+        asset: {
+          id: 'stem-vox-0001',
+          name: 'MySong_Vocals.mp3',
+          sampleRate: 48000,
+          numberOfChannels: 2,
+          duration: 12.5,
+          sourceKind: 'imported',
+        },
+      },
+      {
+        asset: {
+          id: 'stem-inst-0002',
+          name: 'MySong_(No_Vocals).mp3',
+          sampleRate: 48000,
+          numberOfChannels: 2,
+          duration: 12.5,
+          sourceKind: 'imported',
+        },
+      },
+    ])
+
+    expect(created).toHaveLength(2)
+    expect(created[0].kind).toBe('vocal')
+    expect(created[1].kind).toBe('backing')
+
+    const state = useDawStore.getState()
+    // Existing starter tracks are untouched; stems are appended
+    expect(state.project.tracks).toHaveLength(initialCount + 2)
+    expect(state.past).toHaveLength(pastBefore + 1)
+
+    const vocalTrack = state.project.tracks[initialCount]
+    const backingTrack = state.project.tracks[initialCount + 1]
+    expect(vocalTrack.kind).toBe('vocal')
+    expect(backingTrack.kind).toBe('backing')
+    // Pitch Correction stays OFF by default until user enables it
+    expect(vocalTrack.pitch.enabled).toBe(false)
+    expect(backingTrack.pitch.enabled).toBe(false)
+    // Auto-selects the detected vocal track & clip
+    expect(state.selectedTrackId).toBe(vocalTrack.id)
+    expect(state.selectedClipId).toBe(created[0].clipId)
+
+    // Manual track-kind toggle is undoable without mutating pitch.enabled
+    useDawStore.getState().setTrackKind(backingTrack.id, 'vocal')
+    expect(useDawStore.getState().project.tracks[initialCount + 1].kind).toBe('vocal')
+    expect(useDawStore.getState().project.tracks[initialCount + 1].pitch.enabled).toBe(false)
+
+    // Undo reverts track-kind toggle
+    expect(useDawStore.getState().undo()).toBe(true)
+    expect(useDawStore.getState().project.tracks[initialCount + 1].kind).toBe('backing')
+
+    // Second Undo reverts the entire multi-stem import atomically
+    expect(useDawStore.getState().undo()).toBe(true)
+    expect(useDawStore.getState().project.tracks).toHaveLength(initialCount)
+    expect(useDawStore.getState().project.assets['stem-vox-0001']).toBeUndefined()
+    expect(useDawStore.getState().project.assets['stem-inst-0002']).toBeUndefined()
+  })
 })
+
 

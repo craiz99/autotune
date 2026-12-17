@@ -4,14 +4,18 @@ import { join, resolve } from 'node:path'
 import { _electron as electron, expect, test } from '@playwright/test'
 import { synthesizeFormantVocal } from '../../src/dsp/demoVocalSynth'
 import { analyzeYin } from '../../src/dsp/yin'
+import { encodeMp3 } from '../../src/shared/mp3Codec'
 import { midiToHz } from '../../src/shared/musicTheory'
 import { decodeWav, encodeWav } from '../../src/shared/wavCodec'
 import { readStoreZip } from '../../src/shared/zipStore'
 
 const tmpDir = join(tmpdir(), `inton-e2e-${Date.now()}`)
 const fakeMicWavPath = join(tmpDir, 'offpitch_c4_minus45c.wav')
+const vocalStemMp3Path = join(tmpDir, 'DemoTrack_Vocals.mp3')
+const backingStemMp3Path = join(tmpDir, 'DemoTrack_(No_Vocals).mp3')
 const projectSavePath = join(tmpDir, 'session.inton')
 const exportWavPath = join(tmpDir, 'mixdown.wav')
+const exportMp3Path = join(tmpDir, 'remix_320k.mp3')
 const screenshotDir = process.env.INTON_E2E_SCREENSHOT_DIR || tmpDir
 
 function median(values: number[]): number {
@@ -20,7 +24,7 @@ function median(values: number[]): number {
   return sorted.length % 2 === 1 ? sorted[mid] : 0.5 * (sorted[mid - 1] + sorted[mid])
 }
 
-test.beforeAll(() => {
+test.beforeAll(async () => {
   mkdirSync(tmpDir, { recursive: true })
   if (screenshotDir !== tmpDir) {
     mkdirSync(screenshotDir, { recursive: true })
@@ -41,6 +45,33 @@ test.beforeAll(() => {
   })
   const wavBytes = encodeWav([samples], sr, 16)
   writeFileSync(fakeMicWavPath, wavBytes)
+
+  // Playwright compiles specs as CJS; load @breezystack/lamejs's true ESM entry natively
+  const { Mp3Encoder } = (await (new Function(
+    'return import("@breezystack/lamejs")',
+  )() as Promise<{ Mp3Encoder: typeof import('@breezystack/lamejs').Mp3Encoder }>))
+
+  // Generate real MP3 stem fixtures (2s vocal stem + 2s stereo backing pad) via pure-JS MP3 encoder
+  const stemVocal = synthesizeFormantVocal({
+    durationSec: 2.0,
+    sampleRate: sr,
+    f0AtSec: () => targetHz,
+    vowel: 'a',
+    amplitude: 0.4,
+    attackSec: 0.015,
+    releaseSec: 0.015,
+  })
+  writeFileSync(vocalStemMp3Path, encodeMp3([stemVocal, stemVocal], sr, 192, Mp3Encoder))
+
+  const backingFrames = Math.floor(2.0 * sr)
+  const backingL = new Float32Array(backingFrames)
+  const backingR = new Float32Array(backingFrames)
+  for (let i = 0; i < backingFrames; i++) {
+    const t = i / sr
+    backingL[i] = 0.12 * Math.sin(2 * Math.PI * 130.81 * t)
+    backingR[i] = 0.12 * Math.sin(2 * Math.PI * 196.0 * t)
+  }
+  writeFileSync(backingStemMp3Path, encodeMp3([backingL, backingR], sr, 192, Mp3Encoder))
 })
 
 test.afterAll(() => {
@@ -536,3 +567,232 @@ test('End-to-end Electron fake-mic recording, subtle pitch correction, added vib
     if (electronApp.process().exitCode === null) await electronApp.close().catch(() => undefined)
   }
 })
+
+test('End-to-end Electron multi-file MP3 stem import, auto-classification, track toggle, vocal pitch edit, and stereo MP3 export', async () => {
+  const electronApp = await electron.launch({
+    args: [
+      resolve(process.cwd(), 'out/main/index.js'),
+      '--no-sandbox',
+      '--disable-gpu',
+      '--mute-audio',
+      '--autoplay-policy=no-user-gesture-required',
+    ],
+    env: {
+      ...process.env,
+      DISPLAY: process.env.DISPLAY || ':99',
+    },
+  })
+
+  const consoleErrors: string[] = []
+  const pageErrors: string[] = []
+
+  try {
+    const page = await electronApp.firstWindow()
+    await page.setViewportSize({ width: 1080, height: 680 })
+
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') {
+        consoleErrors.push(msg.text())
+      }
+    })
+    page.on('pageerror', (err) => {
+      pageErrors.push(String(err))
+    })
+
+    await page.waitForSelector('[data-testid="inton-app"]', { timeout: 15_000 })
+
+    // 1. Open Import Stems modal at 1080x680 and verify AI splitters guide is visible and fits viewport
+    await page.getByTestId('btn-import').click()
+    await expect(page.getByTestId('import-stems-modal')).toBeVisible()
+    await expect(page.getByTestId('import-ai-tools-guide')).toBeVisible()
+    await expect(page.getByTestId('stem-tool-uvr5')).toBeVisible()
+    await expect(page.getByTestId('stem-tool-demucs')).toBeVisible()
+    await expect(page.getByTestId('stem-tool-bandlab')).toBeVisible()
+
+    // Stub native open dialog to return BOTH MP3 stems (backing first to verify vocal-first ordering)
+    await electronApp.evaluate(
+      ({ dialog }, paths) => {
+        dialog.showOpenDialog = (async () => ({
+          canceled: false,
+          filePaths: paths,
+        })) as typeof dialog.showOpenDialog
+      },
+      [backingStemMp3Path, vocalStemMp3Path],
+    )
+
+    await page.getByTestId('import-choose-files').click()
+    await expect(page.getByTestId('import-staged-list')).toBeVisible()
+    // Row 0 is DemoTrack_(No_Vocals).mp3 -> BACK; Row 1 is DemoTrack_Vocals.mp3 -> VOCAL
+    await expect(page.getByTestId('import-staged-backing-0')).toHaveAttribute('aria-pressed', 'true')
+    await expect(page.getByTestId('import-staged-vocal-1')).toHaveAttribute('aria-pressed', 'true')
+    await page.screenshot({ path: join(screenshotDir, 'e2e_import_stems_modal.png') })
+
+    // 2. Confirm multi-stem import -> appends 2 tracks (4 total), vocal first, Pitch OFF by default
+    await page.getByTestId('import-modal-confirm').click()
+    await expect(page.getByTestId('import-stems-modal')).toBeHidden({ timeout: 15_000 })
+    await expect(page.getByTestId('timeline-clip')).toHaveCount(2, { timeout: 10_000 })
+
+    // Track 2 (index 2) is appended Vocal stem (VOX); Track 3 (index 3) is appended Backing stem (BG)
+    await expect(page.getByTestId('track-kind-2')).toHaveText('VOX')
+    await expect(page.getByTestId('track-kind-3')).toHaveText('BG')
+
+    // Pitch Correction defaults to OFF on the newly selected vocal stem
+    await expect(page.getByTestId('pitch-enabled-toggle')).toHaveAttribute('aria-pressed', 'false')
+
+    // 3. Verify manual TrackHeader VOX/BG toggle works and round-trips
+    await page.getByTestId('track-kind-3').click()
+    await expect(page.getByTestId('track-kind-3')).toHaveText('VOX')
+    await page.getByTestId('track-kind-3').click()
+    await expect(page.getByTestId('track-kind-3')).toHaveText('BG')
+
+    // Re-select vocal stem track and enable Pitch Correction
+    await page.getByTestId('track-header-2').click()
+    await page.getByTestId('pitch-enabled-toggle').click()
+    await expect(page.getByTestId('pitch-enabled-toggle')).toHaveAttribute('aria-pressed', 'true')
+    await page.waitForTimeout(800)
+
+    // 4. Open Export modal, switch to MP3 (320 kbps), and export stereo remix to MP3
+    await electronApp.evaluate(({ dialog }, targetPath) => {
+      dialog.showSaveDialog = (async () => ({
+        canceled: false,
+        filePath: targetPath,
+      })) as typeof dialog.showSaveDialog
+    }, exportMp3Path)
+
+    await page.getByTestId('btn-export').click()
+    await expect(page.getByTestId('export-modal')).toBeVisible()
+    await page.getByTestId('export-format-mp3').click()
+    await expect(page.getByTestId('export-format-mp3')).toHaveAttribute('aria-pressed', 'true')
+    await expect(page.getByTestId('export-mp3-320')).toHaveAttribute('aria-pressed', 'true')
+    await expect(page.getByTestId('export-filename')).toHaveValue(/\.mp3$/i)
+    await page.screenshot({ path: join(screenshotDir, 'e2e_export_mp3_modal.png') })
+
+    await page.getByTestId('export-confirm').click()
+    await expect(page.getByTestId('export-modal')).toBeHidden({ timeout: 25_000 })
+
+    await expect
+      .poll(() => existsSync(exportMp3Path), { timeout: 10_000 })
+      .toBe(true)
+
+    const mp3Bytes = new Uint8Array(readFileSync(exportMp3Path))
+    expect(mp3Bytes.byteLength).toBeGreaterThan(20_000)
+    // Verify valid MPEG-1 Layer III frame sync in exported MP3
+    let foundSync = false
+    for (let i = 0; i + 1 < mp3Bytes.length; i++) {
+      if (mp3Bytes[i] === 0xff && (mp3Bytes[i + 1] & 0xfe) === 0xfa) {
+        foundSync = true
+        break
+      }
+    }
+    expect(foundSync).toBe(true)
+
+    // Decode exported MP3 in Chromium Web Audio and verify stereo channels, duration, and both stems' energy
+    const mp3Analysis = await page.evaluate(async (rawBytes: number[]) => {
+      const ctx = new AudioContext()
+      try {
+        const u8 = new Uint8Array(rawBytes)
+        const decoded = await ctx.decodeAudioData(u8.buffer.slice(0))
+        const sr = decoded.sampleRate
+        const start = Math.floor(0.3 * sr)
+        const end = Math.min(decoded.length, Math.floor(1.7 * sr))
+        const len = Math.max(1, end - start)
+
+        // Normalized single-bin DFT magnitude via Goertzel algorithm
+        const toneMag = (samples: Float32Array, freqHz: number): number => {
+          const omega = (2 * Math.PI * freqHz) / sr
+          const coeff = 2 * Math.cos(omega)
+          let s1 = 0
+          let s2 = 0
+          for (let i = start; i < end; i++) {
+            const s0 = samples[i] + coeff * s1 - s2
+            s2 = s1
+            s1 = s0
+          }
+          const power = s1 * s1 + s2 * s2 - coeff * s1 * s2
+          return (2 * Math.sqrt(Math.max(0, power))) / len
+        }
+
+        const chL = decoded.getChannelData(0)
+        const chR = decoded.numberOfChannels >= 2 ? decoded.getChannelData(1) : chL
+
+        let peakL = 0
+        let peakR = 0
+        let nonFinite = 0
+        for (let i = 0; i < decoded.length; i++) {
+          if (!Number.isFinite(chL[i]) || !Number.isFinite(chR[i])) nonFinite++
+          const aL = Math.abs(chL[i])
+          const aR = Math.abs(chR[i])
+          if (aL > peakL) peakL = aL
+          if (aR > peakR) peakR = aR
+        }
+
+        const bandPeak = (samples: Float32Array, minHz: number, maxHz: number, stepHz = 0.5): number => {
+          let best = 0
+          for (let f = minHz; f <= maxHz + 1e-6; f += stepHz) {
+            const m = toneMag(samples, f)
+            if (m > best) best = m
+          }
+          return best
+        }
+
+        return {
+          numberOfChannels: decoded.numberOfChannels,
+          duration: decoded.duration,
+          peakL,
+          peakR,
+          nonFinite,
+          // Vocal stem (59.55 MIDI -> ~258.6 Hz @ 55% strength, with formant energy at 3x ~776 Hz)
+          vocalF0L: bandPeak(chL, 254, 263),
+          vocalF0R: bandPeak(chR, 254, 263),
+          vocalFormantL: bandPeak(chL, 760, 792, 1.0),
+          vocalFormantR: bandPeak(chR, 760, 792, 1.0),
+          // Backing stem: L = 130.81 Hz (C3), R = 196.00 Hz (G3), off-band reference = 165.00 Hz
+          backingL_130: toneMag(chL, 130.81),
+          backingL_196: toneMag(chL, 196.0),
+          backingR_130: toneMag(chR, 130.81),
+          backingR_196: toneMag(chR, 196.0),
+          noiseL: toneMag(chL, 165.0),
+          noiseR: toneMag(chR, 165.0),
+        }
+      } finally {
+        await ctx.close().catch(() => undefined)
+      }
+    }, Array.from(mp3Bytes))
+
+    console.log('[e2e] decoded MP3 analysis:', JSON.stringify(mp3Analysis))
+    expect(mp3Analysis.numberOfChannels).toBe(2)
+    // 2.0s stems + 1.5s reverb tail -> ~3.5s
+    expect(mp3Analysis.duration).toBeGreaterThan(3.0)
+    expect(mp3Analysis.duration).toBeLessThan(4.2)
+    expect(mp3Analysis.nonFinite).toBe(0)
+    expect(mp3Analysis.peakL).toBeGreaterThan(0.1)
+    expect(mp3Analysis.peakR).toBeGreaterThan(0.1)
+
+    // Both stems present in the stereo MP3 mix:
+    // 1. Vocal stem fundamental + formant harmonic strong on both channels
+    expect(mp3Analysis.vocalF0L).toBeGreaterThan(Math.max(0.02, mp3Analysis.noiseL * 5))
+    expect(mp3Analysis.vocalF0R).toBeGreaterThan(Math.max(0.02, mp3Analysis.noiseR * 5))
+    expect(mp3Analysis.vocalFormantL).toBeGreaterThan(Math.max(0.05, mp3Analysis.noiseL * 10))
+    expect(mp3Analysis.vocalFormantR).toBeGreaterThan(Math.max(0.05, mp3Analysis.noiseR * 10))
+    // 2. Stereo backing stem: 130.81 Hz dominant on Left, 196.00 Hz dominant on Right
+    expect(mp3Analysis.backingL_130).toBeGreaterThan(Math.max(0.02, mp3Analysis.noiseL * 5))
+    expect(mp3Analysis.backingL_130).toBeGreaterThan(mp3Analysis.backingL_196 * 3)
+    expect(mp3Analysis.backingR_196).toBeGreaterThan(Math.max(0.02, mp3Analysis.noiseR * 5))
+    expect(mp3Analysis.backingR_196).toBeGreaterThan(mp3Analysis.backingR_130 * 3)
+
+    expect(pageErrors).toEqual([])
+    expect(consoleErrors).toEqual([])
+  } finally {
+    await electronApp
+      .evaluate(({ dialog, app }) => {
+        dialog.showMessageBox = (async () => ({
+          response: 0,
+          checkboxChecked: false,
+        })) as typeof dialog.showMessageBox
+        setTimeout(() => app.exit(0), 1500)
+      })
+      .catch(() => {})
+    if (electronApp.process().exitCode === null) await electronApp.close().catch(() => undefined)
+  }
+})
+

@@ -242,12 +242,26 @@ export interface MicDiagnosticsState {
   errorMessage: string | null
 }
 
+export type ExportFormat = 'wav' | 'mp3'
+
+export type Mp3BitrateKbps = 192 | 256 | 320
+
 export interface ExportWavOptions {
   sampleRate: 44100 | 48000
   bitDepth: 16 | 24
   normalize: boolean
   targetPeakDbfs: number
   filename: string
+}
+
+export interface ExportAudioOptions extends ExportWavOptions {
+  format: ExportFormat
+  mp3BitrateKbps: Mp3BitrateKbps
+}
+
+export interface ImportedAudioFilePayload {
+  name: string
+  data: ArrayBuffer
 }
 
 export type MenuAction =
@@ -286,7 +300,15 @@ export interface IntonApi {
   openMicPrivacySettings(): Promise<void>
   relaunchApp(): Promise<void>
   resetActiveProject(): Promise<void>
-  openAudioFileDialog(): Promise<{ canceled: boolean; name?: string; data?: ArrayBuffer; error?: string }>
+  openAudioFileDialog(): Promise<{
+    canceled: boolean
+    files?: ImportedAudioFilePayload[]
+    name?: string
+    data?: ArrayBuffer
+    warning?: string
+    error?: string
+  }>
+  openExternalUrl(req: { url: string }): Promise<{ ok: boolean; error?: string }>
   beginSaveProject(req: {
     projectJson: string
     saveAs: boolean
@@ -318,7 +340,7 @@ export interface IntonApi {
     length: number
   }): Promise<{ data: Uint8Array; done: boolean }>
   closeProjectTransfer(req: { transferId: string }): Promise<void>
-  beginExportWav(req: { defaultFilename: string }): Promise<{
+  beginExportWav(req: { defaultFilename: string; format?: ExportFormat }): Promise<{
     canceled: boolean
     transferId?: string
     error?: string

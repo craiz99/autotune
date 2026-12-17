@@ -8,6 +8,7 @@ import {
   midiToHz,
   midiToNoteName,
 } from '../shared/musicTheory'
+import { classifyStemFilename, sortStemImportBatch } from '../shared/stemClassifier'
 import {
   MIN_CLIP_DURATION_SEC,
   PROJECT_SCHEMA_VERSION,
@@ -17,6 +18,7 @@ import type {
   AudioInputConfig,
   Clip,
   EffectivePitchParams,
+  ExportAudioOptions,
   ExportWavOptions,
   ExternalOpenRequest,
   MicDiagnosticsState,
@@ -24,6 +26,7 @@ import type {
   PitchContourOutput,
   Project,
   Track,
+  TrackKind,
 } from '../shared/types'
 import { validateProjectAudio, WEB_ARCHIVE_BYTES } from '../shared/projectAudio'
 import { decodeWav, encodeWav } from '../shared/wavCodec'
@@ -35,11 +38,12 @@ import {
   isTrackAudible,
   useDawStore,
 } from '../store/dawStore'
+import type { ImportedTrackEntry } from '../store/dawStore'
 import { AudioBufferPool } from './audioBufferPool'
 import { MetronomeScheduler } from './metronome'
 import { detectIsIOSDevice, MicInputManager } from './micInputManager'
 import { ExportBuffers } from './exportBuffers'
-import { exportProjectToWav } from './offlineExport'
+import { exportProjectToAudio } from './offlineExport'
 import type { PitchWorkerRequest, PitchWorkerResponse } from './pitchWorker'
 import { buildMasterGraph, buildTrackStripGraph } from './trackStrip'
 import type { MasterGraph, TrackStripGraph } from './trackStrip'
@@ -244,7 +248,12 @@ export class AudioEngine {
   private telemetryRafId: number | null = null
   private previewLeaseActive = false
   private openOperationInFlight = false
+  private sessionGen = 0
   private handledExternalRequestIds = new Set<string>()
+
+  getSessionGeneration(): number {
+    return this.sessionGen
+  }
 
   // Zero-install Web App IndexedDB session persistence (strictly disabled in Electron desktop)
   private webSessionStore: WebSessionStorageAdapter = defaultWebSessionStore
@@ -340,7 +349,8 @@ export class AudioEngine {
         this.openOperationInFlight ||
         preState.isRecording ||
         preState.isCountingIn ||
-        preState.isExportModalOpen
+        preState.isExportModalOpen ||
+        preState.isImportModalOpen
       ) {
         return false
       }
@@ -364,7 +374,9 @@ export class AudioEngine {
         this.webUserHasMutated ||
         this.openOperationInFlight ||
         postState.isRecording ||
-        postState.isCountingIn
+        postState.isCountingIn ||
+        postState.isExportModalOpen ||
+        postState.isImportModalOpen
       ) {
         return false
       }
@@ -375,6 +387,7 @@ export class AudioEngine {
         validateProjectAudio(saved.project, loadedBuffers)
         const loaded = useDawStore.getState().loadProject(saved.project, assetIds)
         if (!loaded) return false
+        this.sessionGen++
         this.resetPitchRenderState()
         this.bufferPool.clearAll()
         for (const [assetId, buf] of loadedBuffers.entries()) {
@@ -413,7 +426,7 @@ export class AudioEngine {
     const state = useDawStore.getState()
     if (
       this.openOperationInFlight || this.saving || state.isRecording ||
-      state.isCountingIn || state.isExportModalOpen || this.isStartingRecord
+      state.isCountingIn || state.isExportModalOpen || state.isImportModalOpen || this.isStartingRecord
     ) return
     this.openOperationInFlight = true
     try {
@@ -423,7 +436,12 @@ export class AudioEngine {
         if (choice === 'save' && !(await this.saveProject(false, true))) return
       }
       const current = useDawStore.getState()
-      if (current.isRecording || current.isCountingIn || current.isExportModalOpen) return
+      if (
+        current.isRecording ||
+        current.isCountingIn ||
+        current.isExportModalOpen ||
+        current.isImportModalOpen
+      ) return
       await action()
     } catch (err) {
       state.setActiveBanner({ type: 'error', message: err instanceof Error ? err.message : 'Could not replace session.' })
@@ -438,6 +456,7 @@ export class AudioEngine {
 
   private async clearSession(): Promise<void> {
     const state = useDawStore.getState()
+    this.sessionGen++
     this.webUserHasMutated = true
     this.webAutosaveGen++
     if (this.webAutosaveTimer !== null) {
@@ -578,6 +597,7 @@ export class AudioEngine {
 
   dispose(): void {
     this.transportGen++
+    this.sessionGen++
     this.webAutosaveGen++
     if (this.webAutosaveTimer !== null) {
       clearTimeout(this.webAutosaveTimer)
@@ -2914,36 +2934,140 @@ export class AudioEngine {
     }
   }
 
-  async importAudioBuffer(name: string, arrayBuffer: ArrayBuffer): Promise<void> {
+  async importAudioBuffers(
+    items: readonly { name: string; arrayBuffer: ArrayBuffer; kind?: TrackKind }[],
+    options?: { expectedSessionGen?: number; preSkipped?: readonly string[] },
+  ): Promise<{
+    importedCount: number
+    failed: { name: string; reason: string }[]
+    aborted?: boolean
+  }> {
     this.init()
-    const ctx = await this.ensureAudioContextCreated()
-    const audioBuffer = await this.decodeArrayBufferToAudioBuffer(ctx, arrayBuffer)
+    const expectedSessionGen = options?.expectedSessionGen ?? this.sessionGen
+    const startProjectId = useDawStore.getState().project.id
+    const preSkipped = options?.preSkipped ?? []
 
-    if (audioBuffer.duration < MIN_CLIP_DURATION_SEC) {
+    const isStale = () =>
+      this.sessionGen !== expectedSessionGen ||
+      useDawStore.getState().project.id !== startProjectId
+
+    if (items.length === 0 || isStale()) {
+      return { importedCount: 0, failed: [], ...(isStale() ? { aborted: true } : {}) }
+    }
+
+    const ctx = await this.ensureAudioContextCreated()
+    if (isStale()) return { importedCount: 0, failed: [], aborted: true }
+
+    const failed: { name: string; reason: string }[] = []
+    const decodedItems: {
+      name: string
+      kind: TrackKind
+      assetId: string
+      buffer: AudioBuffer
+      meta: AssetMeta
+    }[] = []
+
+    for (const item of items) {
+      if (isStale()) return { importedCount: 0, failed: [], aborted: true }
+      try {
+        const audioBuffer = await this.decodeArrayBufferToAudioBuffer(ctx, item.arrayBuffer)
+        if (isStale()) return { importedCount: 0, failed: [], aborted: true }
+        if (audioBuffer.duration < MIN_CLIP_DURATION_SEC) {
+          failed.push({
+            name: item.name,
+            reason: `shorter than ${MIN_CLIP_DURATION_SEC}s`,
+          })
+          continue
+        }
+        const assetId = generateId()
+        const kind: TrackKind = item.kind ?? classifyStemFilename(item.name)
+        const meta: AssetMeta = {
+          id: assetId,
+          name: item.name,
+          sampleRate: audioBuffer.sampleRate,
+          numberOfChannels: audioBuffer.numberOfChannels,
+          duration: audioBuffer.duration,
+          sourceKind: 'imported',
+        }
+        decodedItems.push({ name: item.name, kind, assetId, buffer: audioBuffer, meta })
+      } catch (err) {
+        if (isStale()) return { importedCount: 0, failed: [], aborted: true }
+        failed.push({
+          name: item.name,
+          reason: err instanceof Error ? err.message : 'unsupported or corrupt audio file',
+        })
+      }
+    }
+
+    if (isStale()) return { importedCount: 0, failed: [], aborted: true }
+
+    const allSkippedMessages = [
+      ...preSkipped,
+      ...failed.map((f) => `${f.name}: ${f.reason}`),
+    ]
+
+    if (decodedItems.length === 0) {
+      useDawStore.getState().setActiveBanner({
+        type: 'error',
+        message:
+          allSkippedMessages.length > 0
+            ? `Import failed: ${allSkippedMessages.join('; ')}`
+            : 'No valid audio files could be imported.',
+      })
+      return { importedCount: 0, failed }
+    }
+
+    const preCommitState = useDawStore.getState()
+    if (preCommitState.isRecording || preCommitState.isCountingIn) {
+      return { importedCount: 0, failed, aborted: true }
+    }
+
+    const ordered = sortStemImportBatch(decodedItems)
+    for (const entry of ordered) {
+      this.bufferPool.setDryBuffer(entry.assetId, entry.buffer)
+    }
+
+    const storeEntries: ImportedTrackEntry[] = ordered.map((entry) => ({
+      asset: entry.meta,
+      kind: entry.kind,
+      timelineStart: 0,
+      name: entry.name,
+    }))
+
+    const added = useDawStore.getState().addImportedTracks(storeEntries)
+    if (added.length === 0) {
+      // Evict orphaned dry buffers immediately if store rejected the import (e.g. recording/count-in)
+      this.bufferPool.garbageCollect(getReferencedAssetIds(useDawStore.getState()))
+      return { importedCount: 0, failed, aborted: true }
+    }
+
+    const vocalCount = added.filter((t) => t.kind === 'vocal').length
+    const backingCount = added.length - vocalCount
+    const summaryParts: string[] = []
+    if (vocalCount > 0) summaryParts.push(`${vocalCount} vocal`)
+    if (backingCount > 0) summaryParts.push(`${backingCount} backing`)
+
+    if (allSkippedMessages.length > 0) {
       useDawStore.getState().setActiveBanner({
         type: 'warning',
-        message: `"${name}" is shorter than ${MIN_CLIP_DURATION_SEC}s and could not be imported.`,
+        message: `Imported ${added.length} track${added.length === 1 ? '' : 's'} (${summaryParts.join(', ')}). Skipped: ${allSkippedMessages.join('; ')}.`,
       })
-      return
+    } else if (added.length > 1 || vocalCount > 0) {
+      useDawStore.getState().setActiveBanner({
+        type: 'info',
+        message: `Imported ${added.length} track${added.length === 1 ? '' : 's'} (${summaryParts.join(', ')}). Pitch Correction starts OFF until enabled.`,
+      })
     }
 
-    const assetId = generateId()
-    this.bufferPool.setDryBuffer(assetId, audioBuffer)
+    return { importedCount: added.length, failed }
+  }
 
-    const meta: AssetMeta = {
-      id: assetId,
-      name,
-      sampleRate: audioBuffer.sampleRate,
-      numberOfChannels: audioBuffer.numberOfChannels,
-      duration: audioBuffer.duration,
-      sourceKind: 'imported',
-    }
-
-    const added = useDawStore.getState().addImportedTrack(meta, 0, name)
-    if (!added) {
-      // Evict orphaned dry buffer immediately if store rejected the import (e.g. recording/count-in)
-      this.bufferPool.garbageCollect(getReferencedAssetIds(useDawStore.getState()))
-    }
+  async importAudioBuffer(
+    name: string,
+    arrayBuffer: ArrayBuffer,
+    kind?: TrackKind,
+  ): Promise<void> {
+    await this.importAudioBuffers([{ name, arrayBuffer, kind }])
   }
 
   loadDemoSession(): Promise<void> {
@@ -3051,6 +3175,7 @@ export class AudioEngine {
     }
 
     this.checkReplacement(previous)
+    this.sessionGen++
     this.stop()
     this.telemetry.isScrubbing = false
     this.scrubWasPlaying = false
@@ -3266,8 +3391,13 @@ export class AudioEngine {
       }
 
       const preState = useDawStore.getState()
-      if (preState.isRecording || preState.isCountingIn || preState.isExportModalOpen) {
-        throw new Error('Stop recording or close the export dialog before opening another project.')
+      if (
+        preState.isRecording ||
+        preState.isCountingIn ||
+        preState.isExportModalOpen ||
+        preState.isImportModalOpen
+      ) {
+        throw new Error('Stop recording or close open dialogs before opening another project.')
       }
 
       const ctx = await this.ensureAudioContextCreated()
@@ -3289,8 +3419,13 @@ export class AudioEngine {
       }
 
       const currentState = useDawStore.getState()
-      if (currentState.isRecording || currentState.isCountingIn || currentState.isExportModalOpen) {
-        throw new Error('Stop recording or close the export dialog before opening another project.')
+      if (
+        currentState.isRecording ||
+        currentState.isCountingIn ||
+        currentState.isExportModalOpen ||
+        currentState.isImportModalOpen
+      ) {
+        throw new Error('Stop recording or close open dialogs before opening another project.')
       }
       if (currentState.isPlaying) {
         this.stop()
@@ -3308,6 +3443,7 @@ export class AudioEngine {
         throw new Error('Stop recording before opening another project.')
       }
 
+      this.sessionGen++
       this.telemetry.isScrubbing = false
       this.scrubWasPlaying = false
       this.resetPitchRenderState()
@@ -3420,7 +3556,13 @@ export class AudioEngine {
 
   private checkReplacement(previous: Project): void {
     const state = useDawStore.getState()
-    if (state.project !== previous || state.isCountingIn || state.isRecording || state.isExportModalOpen) {
+    if (
+      state.project !== previous ||
+      state.isCountingIn ||
+      state.isRecording ||
+      state.isExportModalOpen ||
+      state.isImportModalOpen
+    ) {
       throw new Error('The current session changed. Try opening the project again.')
     }
   }
@@ -3457,8 +3599,13 @@ export class AudioEngine {
       }
 
       const preState = useDawStore.getState()
-      if (preState.isRecording || preState.isCountingIn || preState.isExportModalOpen) {
-        throw new Error('Stop recording or close the export dialog before opening another project.')
+      if (
+        preState.isRecording ||
+        preState.isCountingIn ||
+        preState.isExportModalOpen ||
+        preState.isImportModalOpen
+      ) {
+        throw new Error('Stop recording or close open dialogs before opening another project.')
       }
 
       const ctx = await this.ensureAudioContextCreated()
@@ -3501,10 +3648,15 @@ export class AudioEngine {
         loadedBuffers.set(assetId, buf)
       }
 
-      // Re-check busy state right before mutating store or bufferPool (recording/export could start during async reads)
+      // Re-check busy state right before mutating store or bufferPool (recording/dialog could start during async reads)
       const currentState = useDawStore.getState()
-      if (currentState.isRecording || currentState.isCountingIn || currentState.isExportModalOpen) {
-        throw new Error('Stop recording or close the export dialog before opening another project.')
+      if (
+        currentState.isRecording ||
+        currentState.isCountingIn ||
+        currentState.isExportModalOpen ||
+        currentState.isImportModalOpen
+      ) {
+        throw new Error('Stop recording or close open dialogs before opening another project.')
       }
       if (currentState.isPlaying) {
         this.stop()
@@ -3532,6 +3684,7 @@ export class AudioEngine {
         throw new Error('Stop recording before opening another project.')
       }
 
+      this.sessionGen++
       this.telemetry.isScrubbing = false
       this.scrubWasPlaying = false
       this.resetPitchRenderState()
@@ -3589,11 +3742,11 @@ export class AudioEngine {
     }
 
     const s = useDawStore.getState()
-    if (s.isRecording || s.isCountingIn || s.isExportModalOpen) {
+    if (s.isRecording || s.isCountingIn || s.isExportModalOpen || s.isImportModalOpen) {
       await api.rejectExternalOpen({ requestId: req.requestId }).catch(() => undefined)
       useDawStore.getState().setActiveBanner({
         type: 'warning',
-        message: 'Stop recording or close the export dialog before opening another project.',
+        message: 'Stop recording or close open dialogs before opening another project.',
       })
       return
     }
@@ -3614,13 +3767,18 @@ export class AudioEngine {
       if (openRes.canceled) return
 
       const afterDialog = useDawStore.getState()
-      if (afterDialog.isRecording || afterDialog.isCountingIn || afterDialog.isExportModalOpen) {
+      if (
+        afterDialog.isRecording ||
+        afterDialog.isCountingIn ||
+        afterDialog.isExportModalOpen ||
+        afterDialog.isImportModalOpen
+      ) {
         if (openRes.transferId) {
           await api.closeProjectTransfer({ transferId: openRes.transferId }).catch(() => undefined)
         }
         afterDialog.setActiveBanner({
           type: 'warning',
-          message: 'Stop recording or close the export dialog before opening another project.',
+          message: 'Stop recording or close open dialogs before opening another project.',
         })
         return
       }
@@ -3643,12 +3801,27 @@ export class AudioEngine {
   }
 
   async exportStereoWav(options: ExportWavOptions): Promise<void> {
+    await this.exportStereoAudio({
+      ...options,
+      format: 'wav',
+      mp3BitrateKbps: 320,
+    })
+  }
+
+  async exportStereoAudio(options: ExportAudioOptions): Promise<void> {
     this.init()
     const api = window.intonApi
+    const isMp3 = options.format === 'mp3'
+    const ext = isMp3 ? '.mp3' : '.wav'
+    const mimeType = isMp3 ? 'audio/mpeg' : 'audio/wav'
+    const formatLabel = isMp3 ? `stereo MP3 (${options.mp3BitrateKbps} kbps)` : 'stereo WAV'
 
     let transferId: string | undefined
     if (api) {
-      const beginRes = await api.beginExportWav({ defaultFilename: options.filename })
+      const beginRes = await api.beginExportWav({
+        defaultFilename: options.filename,
+        format: options.format,
+      })
       if (beginRes.canceled) return
       if (beginRes.error || !beginRes.transferId) {
         useDawStore.getState().setActiveBanner({
@@ -3664,47 +3837,47 @@ export class AudioEngine {
       const exportProject = useDawStore.getState().project
       const buffers = await this.prepareExportBuffers(exportProject)
 
-      const wavBytes = await exportProjectToWav({
+      const encodedBytes = await exportProjectToAudio({
         project: exportProject,
         options,
         resolveClipBuffer: (clip) => buffers.resolve(clip),
       })
 
       if (api && transferId) {
-        for (let offset = 0; offset < wavBytes.byteLength; offset += IPC_CHUNK_BYTES) {
-          const slice = wavBytes.subarray(
+        for (let offset = 0; offset < encodedBytes.byteLength; offset += IPC_CHUNK_BYTES) {
+          const slice = encodedBytes.subarray(
             offset,
-            Math.min(wavBytes.byteLength, offset + IPC_CHUNK_BYTES),
+            Math.min(encodedBytes.byteLength, offset + IPC_CHUNK_BYTES),
           )
           const chunkRes = await api.writeExportWavChunk({
             transferId,
             data: slice,
           })
           if (!chunkRes.ok) {
-            throw new Error(chunkRes.error ?? 'Failed to write WAV export chunk.')
+            throw new Error(chunkRes.error ?? `Failed to write ${options.format.toUpperCase()} export chunk.`)
           }
         }
 
         const commitRes = await api.commitExportWav({ transferId })
         if (!commitRes.ok) {
-          throw new Error(commitRes.error ?? 'Failed to finalize WAV export.')
+          throw new Error(commitRes.error ?? `Failed to finalize ${options.format.toUpperCase()} export.`)
         }
         useDawStore.getState().setActiveBanner({
           type: 'info',
-          message: `Exported stereo WAV: ${commitRes.savedName ?? options.filename}`,
+          message: `Exported ${formatLabel}: ${commitRes.savedName ?? options.filename}`,
         })
       } else if (typeof document !== 'undefined') {
-        const filename = options.filename.endsWith('.wav')
+        const filename = options.filename.toLowerCase().endsWith(ext)
           ? options.filename
-          : `${options.filename}.wav`
-        const outcome = await this.deliverBrowserFile(wavBytes, filename, 'audio/wav')
+          : `${options.filename}${ext}`
+        const outcome = await this.deliverBrowserFile(encodedBytes, filename, mimeType)
         if (outcome === 'canceled') return
         useDawStore.getState().setActiveBanner({
           type: 'info',
           message:
             outcome === 'shared'
-              ? `Shared stereo WAV: ${filename}`
-              : `Exported stereo WAV: ${filename}`,
+              ? `Shared ${formatLabel}: ${filename}`
+              : `Exported ${formatLabel}: ${filename}`,
         })
       }
     } catch (err) {
@@ -3713,7 +3886,7 @@ export class AudioEngine {
       }
       useDawStore.getState().setActiveBanner({
         type: 'error',
-        message: err instanceof Error ? err.message : 'WAV export failed.',
+        message: err instanceof Error ? err.message : `${options.format.toUpperCase()} export failed.`,
       })
     }
   }

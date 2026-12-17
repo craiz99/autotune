@@ -1,10 +1,9 @@
-import React, { useEffect, useRef, useState } from 'react'
+import React, { useEffect, useState } from 'react'
 import { audioEngine } from '../../audio/audioEngine'
 import type { WebAutosaveStatus } from '../../audio/webSessionStore'
 import { NOTE_NAMES, SCALE_DEFINITIONS } from '../../shared/musicTheory'
 import type { NoteClass, ScaleId, TimeSignature } from '../../shared/types'
 import { useDawStore } from '../../store/dawStore'
-import { importAudioFromDialog, importAudioFromFile } from '../utils/importAudio'
 
 export interface MobileProjectSheetProps {
   isOpen: boolean
@@ -27,13 +26,13 @@ export const MobileProjectSheet: React.FC<MobileProjectSheetProps> = ({ isOpen, 
   const setProjectScale = useDawStore((s) => s.setProjectScale)
   const setMetronomeEnabled = useDawStore((s) => s.setMetronomeEnabled)
   const setCountInEnabled = useDawStore((s) => s.setCountInEnabled)
+  const setImportModalOpen = useDawStore((s) => s.setImportModalOpen)
   const setExportModalOpen = useDawStore((s) => s.setExportModalOpen)
 
   const [bpmDraft, setBpmDraft] = useState(String(bpm))
   const [autosaveStatus, setAutosaveStatus] = useState<WebAutosaveStatus>(() =>
     audioEngine.getWebAutosaveStatus(),
   )
-  const fileInputRef = useRef<HTMLInputElement | null>(null)
   const isWebMode = typeof window !== 'undefined' && !window.intonApi
   const isBusyRecording = isRecording || isCountingIn
 
@@ -303,25 +302,14 @@ export const MobileProjectSheet: React.FC<MobileProjectSheetProps> = ({ isOpen, 
             data-testid="btn-import"
             disabled={isBusyRecording}
             onClick={() => {
-              void importAudioFromDialog(fileInputRef)
+              onClose()
+              setImportModalOpen(true)
             }}
             className="sw-btn"
             style={{ height: 36, fontSize: '9.5px' }}
           >
-            IMPORT AUDIO
+            IMPORT STEMS
           </button>
-
-          <input
-            ref={fileInputRef}
-            type="file"
-            accept="audio/*,.wav,.mp3,.m4a,.aif,.aiff,.flac,.ogg"
-            className="hidden"
-            onChange={(e) => {
-              const file = e.target.files?.[0]
-              e.target.value = ''
-              void importAudioFromFile(file).then(() => onClose())
-            }}
-          />
 
           <button
             type="button"
@@ -351,7 +339,7 @@ export const MobileProjectSheet: React.FC<MobileProjectSheetProps> = ({ isOpen, 
           </button>
         </div>
 
-        {/* Bottom Primary Row: New/Clear + Export Stereo WAV */}
+        {/* Bottom Primary Row: New/Clear + Export Stereo Audio */}
         <div className="flex items-center gap-2 pt-1">
           <button
             type="button"
@@ -383,7 +371,7 @@ export const MobileProjectSheet: React.FC<MobileProjectSheetProps> = ({ isOpen, 
             className="sw-btn sw-btn--primary flex-[1.5]"
             style={{ height: 38, fontSize: '10px' }}
           >
-            EXPORT WAV →
+            EXPORT AUDIO →
           </button>
         </div>
       </div>

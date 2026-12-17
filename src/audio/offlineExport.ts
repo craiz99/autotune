@@ -1,8 +1,15 @@
 import { generateRoomIR } from '../dsp/impulseResponse'
-import type { Clip, ExportWavOptions, Project } from '../shared/types'
 import { validateClipAudio } from '../shared/projectAudio'
+import type {
+  Clip,
+  ExportAudioOptions,
+  ExportWavOptions,
+  Mp3BitrateKbps,
+  Project,
+} from '../shared/types'
 import { encodeWav } from '../shared/wavCodec'
 import { isTrackAudible } from '../store/dawStore'
+import type { ExportWorkerRequest, ExportWorkerResponse } from './exportWorker'
 import { buildMasterGraph, buildTrackStripGraph, dbToLinear } from './trackStrip'
 
 const REVERB_TAIL_SEC = 1.5
@@ -14,6 +21,18 @@ export interface OfflineExportParams {
   resolveClipBuffer: (clip: Clip) => AudioBuffer
 }
 
+export interface OfflineExportAudioParams {
+  project: Project
+  options: ExportAudioOptions
+  resolveClipBuffer: (clip: Clip) => AudioBuffer
+}
+
+export interface RenderedStereoPcm {
+  left: Float32Array
+  right: Float32Array
+  sampleRate: 44100 | 48000
+}
+
 function createRoomIrBuffer(ctx: BaseAudioContext, sampleRate: number): AudioBuffer {
   const [irL, irR] = generateRoomIR(sampleRate)
   const buf = ctx.createBuffer(2, irL.length, sampleRate)
@@ -22,13 +41,86 @@ function createRoomIrBuffer(ctx: BaseAudioContext, sampleRate: number): AudioBuf
   return buf
 }
 
+let nextExportJobId = 1
+
+async function encodeMp3Fallback(
+  left: Float32Array,
+  right: Float32Array,
+  sampleRate: 44100 | 48000,
+  bitrateKbps: Mp3BitrateKbps,
+): Promise<Uint8Array> {
+  const { encodeMp3 } = await import('../shared/mp3Codec')
+  return encodeMp3([left, right], sampleRate, bitrateKbps)
+}
+
+async function encodeMp3OffThread(
+  left: Float32Array,
+  right: Float32Array,
+  sampleRate: 44100 | 48000,
+  bitrateKbps: Mp3BitrateKbps,
+): Promise<Uint8Array> {
+  if (typeof Worker === 'undefined') {
+    return encodeMp3Fallback(left, right, sampleRate, bitrateKbps)
+  }
+
+  return new Promise<Uint8Array>((resolve, reject) => {
+    let worker: Worker
+    try {
+      worker = new Worker(new URL('./exportWorker.ts', import.meta.url), {
+        type: 'module',
+      })
+    } catch {
+      void encodeMp3Fallback(left, right, sampleRate, bitrateKbps).then(resolve, reject)
+      return
+    }
+
+    const jobId = nextExportJobId++
+    let settled = false
+    const cleanup = () => {
+      worker.onmessage = null
+      worker.onerror = null
+      worker.terminate()
+    }
+
+    worker.onmessage = (event: MessageEvent<ExportWorkerResponse>) => {
+      const msg = event.data
+      if (!msg || msg.jobId !== jobId || settled) return
+      settled = true
+      cleanup()
+      if (msg.type === 'encoded-mp3') {
+        resolve(msg.data)
+      } else {
+        reject(new Error(msg.message || 'MP3 encoding failed.'))
+      }
+    }
+
+    worker.onerror = (err) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      reject(new Error(err.message || 'MP3 export worker crashed.'))
+    }
+
+    const req: ExportWorkerRequest = {
+      type: 'encode-mp3',
+      jobId,
+      sampleRate,
+      bitrateKbps,
+      channels: [left, right],
+    }
+    worker.postMessage(req, [left.buffer, right.buffer])
+  })
+}
+
 /**
  * Render the entire audible project mixdown via `OfflineAudioContext`,
  * reusing identical `buildTrackStripGraph` and `buildMasterGraph` topology
- * (strictly excluding live metronome clicks), applying optional peak normalization,
- * and encoding to 16-bit or 24-bit stereo WAV.
+ * (strictly excluding live metronome clicks), and applying optional peak normalization
+ * or transparent soft-ceiling limiting.
  */
-export async function exportProjectToWav(params: OfflineExportParams): Promise<Uint8Array> {
+export async function renderProjectStereoPcm(
+  params: OfflineExportParams,
+): Promise<RenderedStereoPcm> {
   const { project, options, resolveClipBuffer } = params
 
   const audibleTracks = project.tracks.filter(
@@ -133,22 +225,44 @@ export async function exportProjectToWav(params: OfflineExportParams): Promise<U
     }
   } else {
     // Transparent soft ceiling above -0.18 dBFS (0.98) so Master Limiter attack overshoots
-    // never hard-clip into integer PCM encoding
+    // never hard-clip into integer PCM / MP3 encoding
     const softKnee = 0.98
     const headroom = 1.0 - softKnee
     for (let i = 0; i < left.length; i++) {
       const sL = left[i]
       if (Math.abs(sL) > softKnee) {
-        const limited = Math.sign(sL) * (softKnee + headroom * Math.tanh((Math.abs(sL) - softKnee) / headroom))
+        const limited =
+          Math.sign(sL) * (softKnee + headroom * Math.tanh((Math.abs(sL) - softKnee) / headroom))
         left[i] = Math.max(-1, Math.min(1, limited))
       }
       const sR = right[i]
       if (Math.abs(sR) > softKnee) {
-        const limited = Math.sign(sR) * (softKnee + headroom * Math.tanh((Math.abs(sR) - softKnee) / headroom))
+        const limited =
+          Math.sign(sR) * (softKnee + headroom * Math.tanh((Math.abs(sR) - softKnee) / headroom))
         right[i] = Math.max(-1, Math.min(1, limited))
       }
     }
   }
 
-  return encodeWav([left, right], targetSampleRate, options.bitDepth)
+  return { left, right, sampleRate: targetSampleRate }
+}
+
+/**
+ * Render the audible project mixdown and encode to 16-bit or 24-bit stereo WAV.
+ */
+export async function exportProjectToWav(params: OfflineExportParams): Promise<Uint8Array> {
+  const { left, right, sampleRate } = await renderProjectStereoPcm(params)
+  return encodeWav([left, right], sampleRate, params.options.bitDepth)
+}
+
+/**
+ * Render the audible project mixdown and encode to either stereo WAV (16/24-bit)
+ * or stereo MP3 (192/256/320 kbps CBR via off-thread Web Worker).
+ */
+export async function exportProjectToAudio(params: OfflineExportAudioParams): Promise<Uint8Array> {
+  const { left, right, sampleRate } = await renderProjectStereoPcm(params)
+  if (params.options.format === 'mp3') {
+    return encodeMp3OffThread(left, right, sampleRate, params.options.mp3BitrateKbps)
+  }
+  return encodeWav([left, right], sampleRate, params.options.bitDepth)
 }

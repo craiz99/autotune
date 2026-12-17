@@ -29,12 +29,16 @@ if (!workletCode.includes('registerProcessor')) {
   throw new Error('[verify-web-build] recorderWorklet.js does not call registerProcessor!')
 }
 
-// Ensure pitchWorker bundle exists in dist-web/assets/
+// Ensure pitchWorker and exportWorker bundles exist in dist-web/assets/
 const assetsDir = join(root, 'dist-web/assets')
 const assets = existsSync(assetsDir) ? readdirSync(assetsDir) : []
-const hasWorker = assets.some((name) => name.includes('pitchWorker') && name.endsWith('.js'))
-if (!hasWorker) {
+const hasPitchWorker = assets.some((name) => name.includes('pitchWorker') && name.endsWith('.js'))
+if (!hasPitchWorker) {
   throw new Error('[verify-web-build] Missing compiled pitchWorker bundle in dist-web/assets/')
+}
+const hasExportWorker = assets.some((name) => name.includes('exportWorker') && name.endsWith('.js'))
+if (!hasExportWorker) {
+  throw new Error('[verify-web-build] Missing compiled exportWorker bundle in dist-web/assets/')
 }
 
 // Ensure index.html links manifest and uses relative ./ paths (subpath-safe for GitHub Pages)

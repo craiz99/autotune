@@ -173,12 +173,12 @@ function buildApplicationMenu(): Menu {
         },
         { type: 'separator' },
         {
-          label: 'Import Audio…',
+          label: 'Import Audio / Stems…',
           accelerator: 'CmdOrCtrl+I',
           click: () => sendMenuAction('import-audio'),
         },
         {
-          label: 'Export Stereo WAV…',
+          label: 'Export Audio (WAV / MP3)…',
           accelerator: 'CmdOrCtrl+E',
           click: () => sendMenuAction('export-wav'),
         },

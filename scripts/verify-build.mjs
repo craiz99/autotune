@@ -26,12 +26,16 @@ if (!workletCode.includes('registerProcessor')) {
   throw new Error('[verify-build] recorderWorklet.js does not call registerProcessor!')
 }
 
-// Ensure pitchWorker bundle exists in renderer assets
+// Ensure pitchWorker and exportWorker bundles exist in renderer assets
 const assetsDir = join(root, 'out/renderer/assets')
 const assets = existsSync(assetsDir) ? readdirSync(assetsDir) : []
-const hasWorker = assets.some((name) => name.includes('pitchWorker') && name.endsWith('.js'))
-if (!hasWorker) {
+const hasPitchWorker = assets.some((name) => name.includes('pitchWorker') && name.endsWith('.js'))
+if (!hasPitchWorker) {
   throw new Error('[verify-build] Missing compiled pitchWorker bundle in out/renderer/assets/')
+}
+const hasExportWorker = assets.some((name) => name.includes('exportWorker') && name.endsWith('.js'))
+if (!hasExportWorker) {
+  throw new Error('[verify-build] Missing compiled exportWorker bundle in out/renderer/assets/')
 }
 
 // Ensure preload bundle has no relative require() outside node/electron built-ins

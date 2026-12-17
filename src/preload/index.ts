@@ -38,6 +38,10 @@ const intonApi: IntonApi = {
     return ipcRenderer.invoke('inton:openAudioFileDialog')
   },
 
+  openExternalUrl(req) {
+    return ipcRenderer.invoke('inton:openExternalUrl', req)
+  },
+
   beginSaveProject(req) {
     return ipcRenderer.invoke('inton:beginSaveProject', req)
   },
